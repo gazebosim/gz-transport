@@ -20,12 +20,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <list>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -42,6 +44,7 @@
 #include "gz/transport/Node.hh"
 #include "Discovery.hh"
 #include "ShmHelpers.hh"
+#include "WireSubscriptions.hh"
 
 namespace gz::transport
 {
@@ -100,7 +103,10 @@ namespace gz::transport
       if (this->gzImplementation == "zeromq")
       {
         this->context.reset(new zmq::context_t(1));
-        this->publisher.reset(new zmq::socket_t(*context, ZMQ_PUB));
+        // XPUB instead of PUB: the subscriptions that the remote SUB sockets
+        // send over the data connection are readable on this socket (see
+        // UpdateRemoteSubscribers()).
+        this->publisher.reset(new zmq::socket_t(*context, ZMQ_XPUB));
         this->subscriber.reset(new zmq::socket_t(*context, ZMQ_SUB));
         this->requester.reset(new zmq::socket_t(*context, ZMQ_ROUTER));
         this->responseReceiver.reset(new zmq::socket_t(*context, ZMQ_ROUTER));
@@ -220,6 +226,42 @@ namespace gz::transport
     /// \brief Apply all pending subscriber commands. Only called from the
     /// reception thread.
     public: void RecvSubscriberCmds();
+
+    /// \brief Subscribe to a topic in the subscriber socket, if needed, and
+    /// tell the publishers which message types this process subscribes to
+    /// (see WireSubscriptions). The caller must hold NodeShared::mutex.
+    /// \param[in] _topic Fully qualified topic name.
+    /// \param[in] _types Message types of the local subscribers.
+    /// \param[in] _pUuid UUID of this process.
+    public: void AddSubscription(const std::string &_topic,
+                                 const std::set<std::string> &_types,
+                                 const std::string &_pUuid);
+
+    /// \brief Update the message types that this process subscribes to on
+    /// a topic that is already in the subscriber socket. No types removes
+    /// the topic from the socket. The caller must hold NodeShared::mutex.
+    /// \param[in] _topic Fully qualified topic name.
+    /// \param[in] _types Message types of the local subscribers.
+    /// \param[in] _pUuid UUID of this process.
+    public: void UpdateSubscription(const std::string &_topic,
+                                    const std::set<std::string> &_types,
+                                    const std::string &_pUuid);
+
+    /// \brief Read the pending subscriptions from the publisher socket and
+    /// forget the discovery registrations that they make redundant.
+    /// \param[in, out] _shared The object that owns this one.
+    public: void UpdateRemoteSubscribers(NodeShared &_shared);
+
+    /// \brief Check if a remote process subscribes to a topic with a
+    /// compatible message type. The caller must hold NodeShared::mutex.
+    /// \param[in] _topic Fully qualified topic name.
+    /// \param[in] _type Message type of the publisher.
+    /// \param[in] _registered Subscribers registered through discovery
+    /// (NEW_CONNECTION). Only processes that send no markers are there.
+    /// \return True if there is a remote subscriber.
+    public: bool HasRemoteSubscriber(const std::string &_topic,
+        const std::string &_type,
+        const TopicStorage<MessagePublisher> &_registered) const;
 
     /// \brief Access control handler for plain security.
     /// This function is designed to be run in a thread.
@@ -385,8 +427,21 @@ namespace gz::transport
     /// \brief ZMQ socket to send topic updates.
     public: std::unique_ptr<zmq::socket_t> publisher;
 
+    /// \brief Remote subscribers reported by the publisher socket.
+    /// Guarded by NodeShared::mutex.
+    public: WireSubscriptions wireSubscriptions;
+
+    /// \brief Last time that the publisher socket was read for
+    /// subscriptions. Guarded by NodeShared::mutex.
+    public: std::chrono::steady_clock::time_point lastWireUpdate;
+
     /// \brief ZMQ socket to receive topic updates.
     public: std::unique_ptr<zmq::socket_t> subscriber;
+
+    /// \brief Subscriptions set in the subscriber socket: topic -> message
+    /// types with a marker. ZeroMQ counts repeated subscriptions, so each
+    /// one is set only once. Guarded by NodeShared::mutex.
+    public: std::map<std::string, std::set<std::string>> subscriptions;
 
     /// \brief ZMQ socket for sending service call requests.
     public: std::unique_ptr<zmq::socket_t> requester;

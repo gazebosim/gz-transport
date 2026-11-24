@@ -143,6 +143,28 @@ void sendAuthErrorHelper(zmq::socket_t &_socket, const std::string &_err)
 namespace gz::transport
 {
 //////////////////////////////////////////////////
+/// \brief Message types of the local subscribers of a topic.
+/// \param[in] _subscribers Local subscribers.
+/// \param[in] _topic Fully qualified topic name.
+/// \return The message types.
+static std::set<std::string> LocalSubscriberTypes(
+    const NodeShared::HandlerWrapper &_subscribers, const std::string &_topic)
+{
+  std::set<std::string> types;
+  std::map<std::string, ISubscriptionHandler_M> normal;
+  _subscribers.normal.Handlers(_topic, normal);
+  for (const auto &node : normal)
+    for (const auto &handler : node.second)
+      types.insert(handler.second->TypeName());
+  std::map<std::string, RawSubscriptionHandler_M> raw;
+  _subscribers.raw.Handlers(_topic, raw);
+  for (const auto &node : raw)
+    for (const auto &handler : node.second)
+      types.insert(handler.second->TypeName());
+  return types;
+}
+
+//////////////////////////////////////////////////
 NodeShared *NodeShared::Instance()
 {
   // Create an instance of NodeShared per process so the ZMQ context
@@ -424,6 +446,11 @@ void NodeShared::RunReceptionTask()
       this->RecvSrvResponse();
     if (items[3].revents & ZMQ_POLLIN)
       this->dataPtr->RecvSubscriberCmds();
+
+    // The publishing threads read the subscriptions when they need them.
+    // Read them here as well, so they do not pile up in a process that
+    // does not publish.
+    this->dataPtr->UpdateRemoteSubscribers(*this);
   }
 }
 
@@ -576,8 +603,8 @@ NodeShared::SubscriberInfo NodeShared::CheckSubscriberInfo(
   info.haveRaw = this->localSubscribers.raw.Handlers(
         _topic, info.rawHandlers);
 
-  info.haveRemote = this->remoteSubscribers.HasTopic(
-        _topic, _msgType);
+  info.haveRemote = this->dataPtr->HasRemoteSubscriber(
+        _topic, _msgType, this->remoteSubscribers);
 
   return info;
 }
@@ -1104,8 +1131,8 @@ void NodeShared::OnNewConnection(const MessagePublisher &_pub)
         this->dataPtr->SendSubscriberCmd(
           NodeSharedPrivate::SubscriberCmd::kConnect, addr);
       }
-      this->dataPtr->SendSubscriberCmd(
-        NodeSharedPrivate::SubscriberCmd::kSubscribe, topic);
+      this->dataPtr->AddSubscription(topic,
+        LocalSubscriberTypes(this->localSubscribers, topic), this->pUuid);
 
       // Register the new connection with the publisher.
       this->connections.AddPublisher(_pub);
@@ -1264,8 +1291,13 @@ void NodeShared::OnNewRegistration(const MessagePublisher &_pub)
     std::cout << "\tNode UUID: [" << nodeUuid << "]" << std::endl;
   }
 
-  // Add a remote subscriber.
   std::lock_guard<std::recursive_mutex> lock(this->mutex);
+
+  // A process that sends markers is tracked through the publisher socket.
+  if (this->dataPtr->wireSubscriptions.HasProcess(procUuid))
+    return;
+
+  // Add a remote subscriber.
   this->remoteSubscribers.AddPublisher(_pub);
 }
 
@@ -1635,6 +1667,110 @@ void NodeSharedPrivate::RecvSubscriberCmds()
     std::cerr << "Error receiving subscriber command: " << _error.what()
               << std::endl;
   }
+}
+
+//////////////////////////////////////////////////
+void NodeSharedPrivate::AddSubscription(const std::string &_topic,
+    const std::set<std::string> &_types, const std::string &_pUuid)
+{
+  // The plain subscription goes first: a publisher only counts this process
+  // as a subscriber when it has both, and by then the data flows.
+  if (this->subscriptions.try_emplace(_topic).second)
+    this->SendSubscriberCmd(SubscriberCmd::kSubscribe, _topic);
+
+  this->UpdateSubscription(_topic, _types, _pUuid);
+}
+
+//////////////////////////////////////////////////
+void NodeSharedPrivate::UpdateSubscription(const std::string &_topic,
+    const std::set<std::string> &_types, const std::string &_pUuid)
+{
+  auto it = this->subscriptions.find(_topic);
+  if (it == this->subscriptions.end())
+    return;
+
+  auto &current = it->second;
+  for (const auto &type : _types)
+  {
+    if (current.count(type) == 0)
+    {
+      this->SendSubscriberCmd(SubscriberCmd::kSubscribe,
+        WireSubscriptions::Marker(_topic, type, _pUuid));
+    }
+  }
+  for (const auto &type : current)
+  {
+    if (_types.count(type) == 0)
+    {
+      this->SendSubscriberCmd(SubscriberCmd::kUnsubscribe,
+        WireSubscriptions::Marker(_topic, type, _pUuid));
+    }
+  }
+  current = _types;
+
+  if (current.empty())
+  {
+    this->SendSubscriberCmd(SubscriberCmd::kUnsubscribe, _topic);
+    this->subscriptions.erase(it);
+  }
+}
+
+//////////////////////////////////////////////////
+void NodeSharedPrivate::UpdateRemoteSubscribers(NodeShared &_shared)
+{
+  // Only ZeroMQ has a publisher socket.
+  if (!this->publisher)
+    return;
+
+  // The publisher socket is not thread safe.
+  std::lock_guard<std::recursive_mutex> lock(_shared.mutex);
+
+  // Reading an empty socket takes a few hundred ns: bound the cost for a
+  // process that publishes at a high rate.
+  const auto now = std::chrono::steady_clock::now();
+  if (now - this->lastWireUpdate < std::chrono::milliseconds(1))
+    return;
+  this->lastWireUpdate = now;
+
+  try
+  {
+    zmq::message_t msg;
+    while (this->publisher->recv(msg, zmq::recv_flags::dontwait))
+    {
+      // The registrations that a process sent through discovery before its
+      // first marker are redundant, and nothing would remove them if the
+      // process died.
+      if (auto pUuid = this->wireSubscriptions.OnMessage(
+            {msg.data<char>(), msg.size()}))
+      {
+        _shared.remoteSubscribers.DelPublishersByProc(*pUuid);
+      }
+    }
+  }
+  catch(const zmq::error_t &_error)
+  {
+    std::cerr << "Error reading subscriptions: " << _error.what()
+              << std::endl;
+  }
+}
+
+//////////////////////////////////////////////////
+bool NodeSharedPrivate::HasRemoteSubscriber(const std::string &_topic,
+    const std::string &_type,
+    const TopicStorage<MessagePublisher> &_registered) const
+{
+  // Only ZeroMQ has a publisher socket.
+  if (!this->publisher)
+    return _registered.HasTopic(_topic, _type);
+
+  if (this->wireSubscriptions.HasSubscriber(_topic, _type))
+    return true;
+
+  // A subscriber that predates the markers registers through discovery,
+  // which tells its message type. Its plain subscription tells that it is
+  // connected, authenticated if needed, and ready to receive the topic.
+  return this->wireSubscriptions.HasPlainSubscription(_topic) &&
+         _registered.HasTopic(_topic, _type);
 }
 
 //////////////////////////////////////////////////
@@ -2207,6 +2343,15 @@ bool NodeShared::Unsubscribe(const std::string &_topic,
             fullyQualifiedTopic, _nUuid, _hUuid);
     }
 
+    // Update the message types that the publishers know about, or remove
+    // the filter for this topic if I am the last subscriber.
+    if (this->GzImplementation() == "zeromq")
+    {
+      this->dataPtr->UpdateSubscription(fullyQualifiedTopic,
+        LocalSubscriberTypes(this->localSubscribers, fullyQualifiedTopic),
+        this->pUuid);
+    }
+
     // Check if there are still local subscribers in this node. If so then we
     // are done here. Otherwise, let others know that this node is no longer
     // interested in the topic
@@ -2220,19 +2365,8 @@ bool NodeShared::Unsubscribe(const std::string &_topic,
     // topics in this node.
     this->RemoveSubscribedTopic(fullyQualifiedTopic, _nUuid);
 
-    // Remove the filter for this topic if I am the last subscriber.
-    if (this->GzImplementation() == "zeromq")
-    {
-      // The reception thread applies it, so messages already queued may
-      // still arrive. They are dropped, since there are no handlers left.
-      if (!this->localSubscribers.HasSubscriber(fullyQualifiedTopic))
-      {
-        this->dataPtr->SendSubscriberCmd(
-          NodeSharedPrivate::SubscriberCmd::kUnsubscribe, fullyQualifiedTopic);
-      }
-    }
 #ifdef HAVE_ZENOH
-    else if (this->GzImplementation() == "zenoh")
+    if (this->GzImplementation() == "zenoh")
       this->MaybeRemoveZenohSubscription(fullyQualifiedTopic);
 #endif
 
@@ -2300,6 +2434,15 @@ bool NodeShared::SubscribeHelper(const std::string &_fullyQualifiedTopic,
     std::lock_guard<std::recursive_mutex> lk(this->mutex);
     // Add the topic to the list of subscribed topics (if it was not before).
     this->dataPtr->topicsSubscribed[_nUuid].insert(_fullyQualifiedTopic);
+
+    // If the topic is already in the subscriber socket, tell the publishers
+    // about the message type of the new subscriber.
+    if (this->GzImplementation() == "zeromq")
+    {
+      this->dataPtr->UpdateSubscription(_fullyQualifiedTopic,
+        LocalSubscriberTypes(this->localSubscribers, _fullyQualifiedTopic),
+        this->pUuid);
+    }
   }
 
   // Discover the list of nodes that publish on the topic.

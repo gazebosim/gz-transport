@@ -383,16 +383,14 @@ bool Node::Publisher::HasConnections() const
   const std::string &topic = publisher.Topic();
   const std::string &msgType = publisher.MsgTypeName();
 
-  std::lock_guard<std::recursive_mutex> lk(this->dataPtr->shared->mutex);
+  auto *shared = this->dataPtr->shared;
+  std::lock_guard<std::recursive_mutex> lk(shared->mutex);
+  shared->dataPtr->UpdateRemoteSubscribers(*shared);
 
-  /// \todo(anyone): Checking "remoteSubscribers.HasTopic()" will return
-  /// true even
-  /// if the subscriber has not successfully authenticated with the
-  /// publisher.
-  /// See Issue #73
   return this->Valid() &&
-    (this->dataPtr->shared->localSubscribers.HasSubscriber(topic, msgType) ||
-     this->dataPtr->shared->remoteSubscribers.HasTopic(topic, msgType));
+    (shared->localSubscribers.HasSubscriber(topic, msgType) ||
+     shared->dataPtr->HasRemoteSubscriber(topic, msgType,
+       shared->remoteSubscribers));
 }
 
 //////////////////////////////////////////////////
@@ -419,9 +417,10 @@ bool Node::Publisher::Publish(const ProtoMsg &_msg)
 
   const std::string &publisherTopic = this->dataPtr->publisher.Topic();
 
+  auto *shared = this->dataPtr->shared;
+  shared->dataPtr->UpdateRemoteSubscribers(*shared);
   const NodeShared::SubscriberInfo &subscribers =
-      this->dataPtr->shared->CheckSubscriberInfo(
-        publisherTopic, publisherMsgType);
+      shared->CheckSubscriberInfo(publisherTopic, publisherMsgType);
 
   // The serialized message size and buffer.
 #if GOOGLE_PROTOBUF_VERSION >= 3004000
@@ -636,8 +635,10 @@ bool Node::Publisher::PublishRaw(
 
   const std::string &topic = this->dataPtr->publisher.Topic();
 
+  auto *shared = this->dataPtr->shared;
+  shared->dataPtr->UpdateRemoteSubscribers(*shared);
   const NodeShared::SubscriberInfo &subscribers =
-      this->dataPtr->shared->CheckSubscriberInfo(topic, _msgType);
+      shared->CheckSubscriberInfo(topic, _msgType);
 
   MessageInfo info;
   info.SetTopicAndPartition(topic);
