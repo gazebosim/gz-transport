@@ -12,7 +12,8 @@ tasks:
     bazel: ${{ bazel }}
     # Register the Rust toolchain (register_toolchains is dev_dependency = True
     # in MODULE.bazel) and expose @rules_rust for the macOS SDKROOT flag below
-    # (see #959; no-op on Linux). Keep the rules_rs version in sync with MODULE.bazel.
+    # (see #959; no-op on Linux). Keep the rules_rs version and Rust toolchain
+    # edition/version in sync with MODULE.bazel.
     setup:
     - echo 'bazel_dep(name = "rules_rs", version = "0.0.109")' >> MODULE.bazel
     - echo 'toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")' >> MODULE.bazel
