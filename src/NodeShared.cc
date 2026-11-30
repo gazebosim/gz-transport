@@ -349,7 +349,9 @@ void NodeShared::RunReceptionTask()
     {
       {static_cast<void*>(*this->dataPtr->subscriber), 0, ZMQ_POLLIN, 0},
       {static_cast<void*>(*this->dataPtr->replier), 0, ZMQ_POLLIN, 0},
-      {static_cast<void*>(*this->dataPtr->responseReceiver), 0, ZMQ_POLLIN, 0}
+      {static_cast<void*>(*this->dataPtr->responseReceiver), 0, ZMQ_POLLIN, 0},
+      {static_cast<void*>(*this->dataPtr->subscriberCmdReceiver), 0,
+        ZMQ_POLLIN, 0}
     };
     try
     {
@@ -368,6 +370,8 @@ void NodeShared::RunReceptionTask()
       this->RecvSrvRequest();
     if (items[2].revents & ZMQ_POLLIN)
       this->RecvSrvResponse();
+    if (items[3].revents & ZMQ_POLLIN)
+      this->dataPtr->RecvSubscriberCmds();
   }
 }
 
@@ -1184,11 +1188,43 @@ void NodeShared::OnNewConnection(const MessagePublisher &_pub)
         this->localSubscribers.NodeUuids(topic, _pub.MsgTypeName());
     for (const std::string &nodeUuid : handlerNodeUuids)
     {
+<<<<<<< HEAD
       pub.SetNUuid(nodeUuid);
 
       // Send a message to the publisher notify it
       // about all my remoteSubscribers.
       this->dataPtr->msgDiscovery->Register(pub);
+=======
+      // ZMQ sockets are not thread safe and the reception thread is polling
+      // the subscriber socket, so let that thread connect and subscribe.
+      if (!this->connections.HasPublisher(addr))
+      {
+        this->dataPtr->SendSubscriberCmd(
+          NodeSharedPrivate::SubscriberCmd::kConnect, addr);
+      }
+      this->dataPtr->SendSubscriberCmd(
+        NodeSharedPrivate::SubscriberCmd::kSubscribe, topic);
+
+      // Register the new connection with the publisher.
+      this->connections.AddPublisher(_pub);
+
+      if (this->dataPtr->verbose)
+        std::cout << "\t* Connected to [" << addr << "] for data\n";
+
+      MessagePublisher pub(_pub);
+      pub.SetPUuid(this->pUuid);
+
+      // Hack: We use this field to store the PUuid of the topic publisher.
+      pub.SetCtrl(_pub.PUuid());
+
+      std::vector<std::string> handlerNodeUuids =
+          this->localSubscribers.NodeUuids(topic, _pub.MsgTypeName());
+      for (const std::string &nodeUuid : handlerNodeUuids)
+      {
+        pub.SetNUuid(nodeUuid);
+        publishersToRegister.push_back(pub);
+      }
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
     }
   }
 }
@@ -1403,6 +1439,7 @@ bool NodeShared::InitializeSockets()
 
     this->dataPtr->requester->set(zmq::sockopt::linger, lingerVal);
     this->dataPtr->requester->set(zmq::sockopt::router_mandatory, routeOn);
+<<<<<<< HEAD
 #else
     char bindEndPoint[1024];
     this->dataPtr->publisher->setsockopt(ZMQ_SNDHWM,
@@ -1440,6 +1477,21 @@ bool NodeShared::InitializeSockets()
     this->dataPtr->requester->setsockopt(ZMQ_ROUTER_MANDATORY, &RouteOn,
       sizeof(RouteOn));
 #endif
+=======
+
+    // Inproc pair carrying subscriber commands to the reception thread.
+    // Unlimited queues, so a sender holding NodeShared::mutex never blocks.
+    std::string cmdEp = "inproc://gz-transport-subscriber-" + this->pUuid;
+    for (auto *sock : {this->dataPtr->subscriberCmdSender.get(),
+                       this->dataPtr->subscriberCmdReceiver.get()})
+    {
+      sock->set(zmq::sockopt::linger, lingerVal);
+      sock->set(zmq::sockopt::sndhwm, 0);
+      sock->set(zmq::sockopt::rcvhwm, 0);
+    }
+    this->dataPtr->subscriberCmdReceiver->bind(cmdEp);
+    this->dataPtr->subscriberCmdSender->connect(cmdEp);
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
   catch(const zmq::error_t& ze)
   {
@@ -1587,18 +1639,12 @@ bool NodeShared::HandlerWrapper::RemoveHandlersForNode(
 
 
 //////////////////////////////////////////////////
-void NodeSharedPrivate::SecurityOnNewConnection()
+void NodeSharedPrivate::SendSubscriberCmd(SubscriberCmd _cmd,
+    const std::string &_arg)
 {
-  std::string user, pass;
-
-  // Set username and pass if they exist
-  // \todo(anyone): This will cause the subscriber to connect only to secure
-  // connections. Would be nice if the subscriber could still connect to
-  // unsecure connections. This might require an unsecure and secure
-  // subscriber.
-  // See issue #74
-  if (userPass(user, pass))
+  try
   {
+<<<<<<< HEAD
 #ifdef IGN_CPPZMQ_POST_4_7_0
     this->subscriber->set(zmq::sockopt::plain_username, user);
     this->subscriber->set(zmq::sockopt::plain_password, pass);
@@ -1606,6 +1652,70 @@ void NodeSharedPrivate::SecurityOnNewConnection()
     this->subscriber->setsockopt(ZMQ_PLAIN_USERNAME, user.c_str(), user.size());
     this->subscriber->setsockopt(ZMQ_PLAIN_PASSWORD, pass.c_str(), pass.size());
 #endif
+=======
+    // Fails only if the sockets were not initialized, in which case there is
+    // no reception thread either.
+    if (this->subscriberCmdSender->send(zmq::buffer(&_cmd, sizeof(_cmd)),
+          zmq::send_flags::sndmore | zmq::send_flags::dontwait) &&
+        this->subscriberCmdSender->send(zmq::buffer(_arg),
+          zmq::send_flags::dontwait))
+    {
+      return;
+    }
+    std::cerr << "Error sending subscriber command: not connected"
+              << std::endl;
+  }
+  catch(const zmq::error_t &_error)
+  {
+    std::cerr << "Error sending subscriber command: " << _error.what()
+              << std::endl;
+  }
+}
+
+//////////////////////////////////////////////////
+void NodeSharedPrivate::RecvSubscriberCmds()
+{
+  zmq::message_t cmd;
+  zmq::message_t arg;
+  try
+  {
+    while (this->subscriberCmdReceiver->recv(cmd, zmq::recv_flags::dontwait))
+    {
+      if (!this->subscriberCmdReceiver->recv(arg) ||
+          cmd.size() != sizeof(SubscriberCmd))
+      {
+        continue;
+      }
+
+      try
+      {
+        switch (*cmd.data<SubscriberCmd>())
+        {
+          case SubscriberCmd::kConnect:
+            this->subscriber->connect(arg.to_string());
+            break;
+          case SubscriberCmd::kSubscribe:
+            this->subscriber->set(zmq::sockopt::subscribe, arg.to_string());
+            break;
+          case SubscriberCmd::kUnsubscribe:
+            this->subscriber->set(zmq::sockopt::unsubscribe, arg.to_string());
+            break;
+          default:
+            break;
+        }
+      }
+      catch(const zmq::error_t &_error)
+      {
+        std::cerr << "Error applying subscriber command: " << _error.what()
+                  << std::endl;
+      }
+    }
+  }
+  catch(const zmq::error_t &_error)
+  {
+    std::cerr << "Error receiving subscriber command: " << _error.what()
+              << std::endl;
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
 }
 
@@ -1626,6 +1736,7 @@ void NodeSharedPrivate::SecurityInit()
 
 #ifdef IGN_CPPZMQ_POST_4_7_0
     this->publisher->set(zmq::sockopt::plain_server, asPlainSecurityServer);
+<<<<<<< HEAD
     this->publisher->set(zmq::sockopt::zap_domain, kIgnAuthDomain);
 #else
     this->publisher->setsockopt(ZMQ_PLAIN_SERVER,
@@ -1633,6 +1744,17 @@ void NodeSharedPrivate::SecurityInit()
     this->publisher->setsockopt(ZMQ_ZAP_DOMAIN, kIgnAuthDomain,
         std::strlen(kIgnAuthDomain));
 #endif
+=======
+    this->publisher->set(zmq::sockopt::zap_domain, kGzAuthDomain);
+
+    // \todo(anyone): This will cause the subscriber to connect only to secure
+    // connections. Would be nice if the subscriber could still connect to
+    // unsecure connections. This might require an unsecure and secure
+    // subscriber.
+    // See issue #74
+    this->subscriber->set(zmq::sockopt::plain_username, user);
+    this->subscriber->set(zmq::sockopt::plain_password, pass);
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
 }
 
@@ -1932,4 +2054,428 @@ int NodeSharedPrivate::NonNegativeEnvVar(const std::string &_envVar,
   }
   return numVal;
 }
+<<<<<<< HEAD
 }  // namespace ignition::transport
+=======
+
+/////////////////////////////////////////////////
+void NodeShared::AddGlobalRelay(const std::string& _relayAddress)
+{
+  dataPtr->msgDiscovery->AddRelayAddress(_relayAddress);
+  dataPtr->srvDiscovery->AddRelayAddress(_relayAddress);
+}
+
+/////////////////////////////////////////////////
+std::vector<std::string> NodeShared::GlobalRelays() const
+{
+  // Merge relays from message and service discovery. They should be identical
+  // since they're typically build from the same sources.
+  //
+  // This is confusing - do we want to add different handling here?
+  auto msgRelays = dataPtr->msgDiscovery->RelayAddresses();
+  std::set<std::string> msgRelaySet(msgRelays.cbegin(), msgRelays.cend());
+  auto srvRelays = dataPtr->srvDiscovery->RelayAddresses();
+  std::set<std::string> srvRelaySet(srvRelays.cbegin(), srvRelays.cend());
+  srvRelaySet.merge(msgRelaySet);
+
+  return std::vector<std::string>(srvRelaySet.cbegin(), srvRelaySet.cend());
+}
+
+/////////////////////////////////////////////////
+std::string NodeShared::GzImplementation() const
+{
+  return this->dataPtr->gzImplementation;
+}
+
+#ifdef HAVE_ZENOH
+/////////////////////////////////////////////////
+std::shared_ptr<zenoh::Session> NodeShared::Session()
+{
+  return this->dataPtr->session;
+}
+
+/////////////////////////////////////////////////
+void NodeShared::EnsureZenohSubscription(const std::string &_topic)
+{
+  // Precondition: caller holds this->mutex.
+  auto &subscriptions = this->dataPtr->zenohSubscribers;
+  if (subscriptions.count(_topic))
+    return;
+
+  // The flag lets MaybeRemoveZenohSubscription retire this subscriber
+  // before its (deferred) undeclare completes. Capturing 'this' is safe:
+  // NodeShared is never destroyed (see Instance()).
+  auto active = std::make_shared<std::atomic<bool>>(true);
+  auto dataHandler = [this, _topic, active](const zenoh::Sample &_sample)
+  {
+    if (!active->load(std::memory_order_acquire))
+      return;
+
+    auto attachment = _sample.get_attachment();
+    if (!attachment.has_value())
+    {
+      std::cerr << "NodeShared::EnsureZenohSubscription(): "
+                << "Unable to find attachment. Ignoring message..."
+                << std::endl;
+      return;
+    }
+    auto msgType = attachment->get().as_string();
+
+    MessageInfo info;
+    info.SetTopicAndPartition(_topic);
+    info.SetType(msgType);
+
+    HandlerInfo handlerInfo = this->CheckHandlerInfo(_topic);
+
+    // SHM-optimized receive: dispatch from a contiguous view into the SHM
+    // buffer when available, falling back to a copied string otherwise.
+    withPayloadView(_sample.get_payload(),
+      [&](const char *_data, std::size_t _size)
+      {
+        this->TriggerCallbacks(info, _data, _size, handlerInfo);
+      });
+  };
+
+  ZenohTopicSubscription subscription;
+  subscription.active = active;
+  subscription.subscriber = std::make_unique<zenoh::Subscriber<void>>(
+    this->dataPtr->session->declare_subscriber(_topic, dataHandler,
+      zenoh::closures::none));
+  subscriptions[_topic] = std::move(subscription);
+}
+
+/////////////////////////////////////////////////
+void NodeShared::MaybeRemoveZenohSubscription(const std::string &_topic)
+{
+  // Precondition: caller holds this->mutex.
+  if (this->localSubscribers.HasSubscriber(_topic))
+    return;
+
+  auto &subscriptions = this->dataPtr->zenohSubscribers;
+  auto it = subscriptions.find(_topic);
+  if (it == subscriptions.end())
+    return;
+
+  ZenohTopicSubscription subscription = std::move(it->second);
+  subscriptions.erase(it);
+
+  // Retire the callback first so a sample racing with the undeclare is
+  // not dispatched to handlers registered by a later Subscribe() on the
+  // same topic.
+  subscription.active->store(false, std::memory_order_release);
+
+  // Undeclaring a Zenoh subscriber waits for its in-flight callbacks.
+  // Such a callback may be blocked on this->mutex (held by the caller)
+  // or may be the very callback that triggered this unsubscribe, so run
+  // the undeclare on a detached thread (same pattern as the handler
+  // destructors in SubscriptionHandler.cc and RepHandler.cc).
+  std::thread([sub = std::move(subscription.subscriber)]() mutable
+  {
+    sub.reset();
+  }).detach();
+}
+
+/////////////////////////////////////////////////
+std::shared_ptr<zenoh::Querier>
+NodeShared::GetOrDeclareZenohQuerier(const std::string &_service)
+{
+  std::lock_guard<std::mutex> lock(this->dataPtr->querierCacheMutex);
+  auto &cache = this->dataPtr->querierCache;
+  auto it = cache.find(_service);
+  if (it != cache.end())
+    return it->second;
+
+  std::shared_ptr<zenoh::Querier> querier;
+  try
+  {
+    zenoh::Session::QuerierOptions opts =
+      zenoh::Session::QuerierOptions::create_default();
+    // BEST_MATCHING (Zenoh's default) routes the query to the closest
+    // matching queryable. For gz-transport's request/reply semantics
+    // (single response expected per service call), this avoids the
+    // "wait for ALL queryables" problem that target=ALL exposes when
+    // a stale or slow peer is in the network.
+    opts.target = zenoh::QueryTarget::Z_QUERY_TARGET_BEST_MATCHING;
+
+    querier = std::make_shared<zenoh::Querier>(
+      this->Session()->declare_querier(zenoh::KeyExpr(_service),
+                                       std::move(opts)));
+  }
+  catch (const zenoh::ZException &e)
+  {
+    std::cerr << "gz-transport zenoh: declare_querier failed for ["
+              << _service << "]: " << e.what() << "\n";
+    return nullptr;
+  }
+
+  cache[_service] = querier;
+  return querier;
+}
+#endif
+
+//////////////////////////////////////////////////
+bool NodeShared::Unsubscribe(const std::string &_topic,
+  const std::string &_nUuid,
+  const NodeOptions &_nOpt,
+  const std::string &_hUuid)
+{
+  // Topic remapping.
+  std::string topic = _topic;
+  _nOpt.TopicRemap(_topic, topic);
+
+  std::string fullyQualifiedTopic;
+  if (!TopicUtils::FullyQualifiedName(_nOpt.Partition(),
+    _nOpt.NameSpace(), _topic, fullyQualifiedTopic))
+  {
+    std::cerr << "Topic [" << _topic << "] is not valid." << std::endl;
+    return false;
+  }
+
+  // Remove handlers from shared pubQueue to avoid invoking callbacks after
+  // unsuscribing to the topic
+  if ((_hUuid.empty() && !this->RemoveHandlersFromPubQueue(topic, _nUuid)) ||
+      (!_hUuid.empty() &&
+       !this->RemoveHandlerFromPubQueue(topic, _nUuid, _hUuid)))
+  {
+    std::cerr << "Error removing subscription handlers from publish queue "
+              << "when unsubscribing from Topic [" << _topic << "]"
+              <<  std::endl;
+  }
+
+  // Flag to track if we need to notify publishers
+  bool shouldNotifyPublishers = false;
+  std::string localAddress;
+  std::string localPUuid;
+
+  {
+    std::lock_guard<std::recursive_mutex> lk(this->mutex);
+
+    // Remove the subscribers for the given topic that belong to this node.
+    if (_hUuid.empty())
+    {
+      this->localSubscribers.RemoveHandlersForNode(
+            fullyQualifiedTopic, _nUuid);
+    }
+    else
+    {
+      this->localSubscribers.RemoveHandler(
+            fullyQualifiedTopic, _nUuid, _hUuid);
+    }
+
+    // Check if there are still local subscribers in this node. If so then we
+    // are done here. Otherwise, let others know that this node is no longer
+    // interested in the topic
+    if (this->localSubscribers.HasSubscriberForNode(
+              fullyQualifiedTopic, _nUuid))
+    {
+      return true;
+    }
+
+    // No more susbcribers so remove the topic from the list of subscribed
+    // topics in this node.
+    this->RemoveSubscribedTopic(fullyQualifiedTopic, _nUuid);
+
+    // Remove the filter for this topic if I am the last subscriber.
+    if (this->GzImplementation() == "zeromq")
+    {
+      // The reception thread applies it, so messages already queued may
+      // still arrive. They are dropped, since there are no handlers left.
+      if (!this->localSubscribers.HasSubscriber(fullyQualifiedTopic))
+      {
+        this->dataPtr->SendSubscriberCmd(
+          NodeSharedPrivate::SubscriberCmd::kUnsubscribe, fullyQualifiedTopic);
+      }
+    }
+#ifdef HAVE_ZENOH
+    else if (this->GzImplementation() == "zenoh")
+      this->MaybeRemoveZenohSubscription(fullyQualifiedTopic);
+#endif
+
+    // Prepare to notify publishers outside the lock
+    shouldNotifyPublishers = true;
+    localAddress = this->dataPtr->myAddress;
+    localPUuid = this->pUuid;
+  }
+
+  // Notify to the publishers that I am no longer interested in the topic.
+  // Called outside the lock to avoid deadlocks with Discovery::mutex.
+  if (shouldNotifyPublishers)
+  {
+    MsgAddresses_M addresses;
+    this->dataPtr->msgDiscovery->Publishers(
+      fullyQualifiedTopic, addresses);
+
+    for (auto &proc : addresses)
+    {
+      std::string dstPUuid = proc.first;
+      MessagePublisher pub(fullyQualifiedTopic, localAddress,
+        dstPUuid, localPUuid, _nUuid,
+        kGenericMessageType, AdvertiseMessageOptions());
+
+      this->dataPtr->msgDiscovery->Unregister(pub);
+    }
+
+    MessagePublisher pub(fullyQualifiedTopic, localAddress,
+      "", localPUuid, _nUuid,
+      kGenericMessageType, AdvertiseMessageOptions());
+
+    this->dataPtr->msgDiscovery->Unregister(pub);
+  }
+
+  return true;
+}
+
+//////////////////////////////////////////////////
+std::unordered_set<std::string> &NodeShared::TopicsSubscribed(
+    const std::string &_nUuid) const
+{
+  std::lock_guard<std::recursive_mutex> lk(this->mutex);
+  return this->dataPtr->topicsSubscribed[_nUuid];
+}
+
+//////////////////////////////////////////////////
+bool NodeShared::RemoveSubscribedTopic(
+    const std::string &_topic,
+    const std::string &_nUuid)
+{
+  std::lock_guard<std::recursive_mutex> lk(this->mutex);
+  if (this->dataPtr->topicsSubscribed.find(_nUuid) ==
+      this->dataPtr->topicsSubscribed.end())
+  {
+    return false;
+  }
+  return this->dataPtr->topicsSubscribed.at(_nUuid).erase(_topic) > 0;
+}
+
+//////////////////////////////////////////////////
+bool NodeShared::SubscribeHelper(const std::string &_fullyQualifiedTopic,
+                                 const std::string &_nUuid)
+{
+  {
+    std::lock_guard<std::recursive_mutex> lk(this->mutex);
+    // Add the topic to the list of subscribed topics (if it was not before).
+    this->dataPtr->topicsSubscribed[_nUuid].insert(_fullyQualifiedTopic);
+  }
+
+  // Discover the list of nodes that publish on the topic.
+  std::string impl = this->GzImplementation();
+  if (impl == "zeromq")
+  {
+    return this->dataPtr->msgDiscovery->Discover(_fullyQualifiedTopic);
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
+bool NodeShared::RemoveHandlersFromPubQueue(const std::string &_topic,
+                                            const std::string &_nUuid)
+{
+  // Remove from pubQueue
+  std::unique_lock<std::mutex> queueLock(
+      this->dataPtr->pubThreadMutex);
+  for (auto &msgDetails : this->dataPtr->pubQueue)
+  {
+    // check if there is a pub queue with message details that has topic
+    // which the node unsubscribes to
+    if (msgDetails->info.Topic() != _topic)
+      continue;
+
+    // remove local handler if it is a handler for this node
+    for (auto handlerIt = msgDetails->localHandlers.begin();
+         handlerIt != msgDetails->localHandlers.end();)
+    {
+      if ((*handlerIt)->NodeUuid() == _nUuid)
+      {
+        msgDetails->localHandlers.erase(handlerIt);
+      }
+      else
+        ++handlerIt;
+    }
+
+    // remove raw handler if it is a handler for this node
+    for (auto handlerIt = msgDetails->rawHandlers.begin();
+         handlerIt != msgDetails->rawHandlers.end();)
+    {
+      if ((*handlerIt)->NodeUuid() == _nUuid)
+        msgDetails->rawHandlers.erase(handlerIt);
+      else
+        ++handlerIt;
+    }
+  }
+
+  return true;
+}
+
+//////////////////////////////////////////////////
+bool NodeShared::RemoveHandlerFromPubQueue(const std::string &_topic,
+                                           const std::string &_nUuid,
+                                           const std::string &_hUuid)
+{
+  // Remove from pubQueue
+  std::unique_lock<std::mutex> queueLock(
+      this->dataPtr->pubThreadMutex);
+  for (auto &msgDetails : this->dataPtr->pubQueue)
+  {
+    // check if there is a pub queue with message details that has topic
+    // which the node unsubscribes to
+    if (msgDetails->info.Topic() != _topic)
+      continue;
+
+    // remove local handler if it is a handler for this node
+    for (auto handlerIt = msgDetails->localHandlers.begin();
+         handlerIt != msgDetails->localHandlers.end();)
+    {
+      if ((*handlerIt)->NodeUuid() == _nUuid &&
+          _hUuid == (*handlerIt)->HandlerUuid())
+      {
+        msgDetails->localHandlers.erase(handlerIt);
+      }
+      else
+      {
+        ++handlerIt;
+      }
+    }
+
+    // remove raw handler if it is a handler for this node
+    for (auto handlerIt = msgDetails->rawHandlers.begin();
+         handlerIt != msgDetails->rawHandlers.end();)
+    {
+      if ((*handlerIt)->NodeUuid() == _nUuid &&
+          _hUuid == (*handlerIt)->HandlerUuid())
+      {
+        msgDetails->rawHandlers.erase(handlerIt);
+      }
+      else
+      {
+        ++handlerIt;
+      }
+    }
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
+std::string NodeShared::ReplierAddress() const
+{
+  return this->dataPtr->myReplierAddress;
+}
+
+//////////////////////////////////////////////////
+std::string NodeShared::MyAddress() const
+{
+  return this->dataPtr->myAddress;
+}
+
+//////////////////////////////////////////////////
+HandlerStorage<IReqHandler> &NodeShared::Requests()
+{
+  return this->dataPtr->requests;
+}
+
+//////////////////////////////////////////////////
+HandlerStorage<IRepHandler> &NodeShared::Repliers()
+{
+  return this->dataPtr->repliers;
+}
+}  // namespace gz::transport
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
