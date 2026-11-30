@@ -20,7 +20,7 @@ jobs:
       - name: Validate changelog entries
         # gazebo-tooling/pr-data-action#3 (jrivero/conventional-commits)
         # TODO: pin to a tag once that PR is merged
-        uses: gazebo-tooling/pr-data-action@2d186e27c038683d94fd2130f920e75b3a961b2e
+        uses: gazebo-tooling/pr-data-action@5a2df89f57c9abd3aab2739b186e0002d30b8c37
         with:
           changelog-dir: '.changelog'
           # Forward ports and release PRs need no entry
