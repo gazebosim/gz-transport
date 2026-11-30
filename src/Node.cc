@@ -654,16 +654,13 @@ bool Node::Unsubscribe(const std::string &_topic)
   this->dataPtr->topicsSubscribed.erase(fullyQualifiedTopic);
 
   // Remove the filter for this topic if I am the last subscriber.
+  // The reception thread applies it, so messages already queued may
+  // still arrive. They are dropped, since there are no handlers left.
   if (!this->dataPtr->shared->localSubscribers
       .HasSubscriber(fullyQualifiedTopic))
   {
-#ifdef IGN_CPPZMQ_POST_4_7_0
-    this->dataPtr->shared->dataPtr->subscriber->set(
-      zmq::sockopt::unsubscribe, fullyQualifiedTopic);
-#else
-    this->dataPtr->shared->dataPtr->subscriber->setsockopt(
-      ZMQ_UNSUBSCRIBE, fullyQualifiedTopic.data(), fullyQualifiedTopic.size());
-#endif
+    this->dataPtr->shared->dataPtr->SendSubscriberCmd(
+      NodeSharedPrivate::SubscriberCmd::kUnsubscribe, fullyQualifiedTopic);
   }
 
   // Notify to the publishers that I am no longer interested in the topic.

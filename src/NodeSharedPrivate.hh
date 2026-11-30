@@ -63,15 +63,39 @@ class NodeSharedPrivate
             subscriber(new zmq::socket_t(*context, ZMQ_SUB)),
             requester(new zmq::socket_t(*context, ZMQ_ROUTER)),
             responseReceiver(new zmq::socket_t(*context, ZMQ_ROUTER)),
-            replier(new zmq::socket_t(*context, ZMQ_ROUTER))
+            replier(new zmq::socket_t(*context, ZMQ_ROUTER)),
+            subscriberCmdSender(new zmq::socket_t(*context, ZMQ_PAIR)),
+            subscriberCmdReceiver(new zmq::socket_t(*context, ZMQ_PAIR))
   {
   }
 
   /// \brief Initialize security
   public: void SecurityInit();
 
-  /// \brief Handle new secure connections
-  public: void SecurityOnNewConnection();
+  /// \brief Commands applied to the subscriber socket by the reception
+  /// thread.
+  public: enum class SubscriberCmd : char
+  {
+    /// \brief Connect to a publisher address.
+    kConnect,
+    /// \brief Add a topic filter.
+    kSubscribe,
+    /// \brief Remove a topic filter.
+    kUnsubscribe
+  };
+
+  /// \brief Ask the reception thread to apply a command to the subscriber
+  /// socket. ZMQ sockets are not thread safe and the reception thread owns
+  /// the subscriber socket. The caller must hold NodeShared::mutex, which
+  /// also serializes the users of the sender socket.
+  /// \param[in] _cmd The command.
+  /// \param[in] _arg Publisher address for kConnect, or topic filter.
+  public: void SendSubscriberCmd(SubscriberCmd _cmd,
+                                 const std::string &_arg);
+
+  /// \brief Apply all pending subscriber commands. Only called from the
+  /// reception thread.
+  public: void RecvSubscriberCmds();
 
   /// \brief Access control handler for plain security.
   /// This function is designed to be run in a thread.
@@ -113,6 +137,14 @@ class NodeSharedPrivate
 
   /// \brief ZMQ socket to receive service call requests.
   public: std::unique_ptr<zmq::socket_t> replier;
+
+  /// \brief ZMQ socket to send subscriber commands to the reception
+  /// thread. Guarded by NodeShared::mutex.
+  public: std::unique_ptr<zmq::socket_t> subscriberCmdSender;
+
+  /// \brief ZMQ socket to receive subscriber commands. Only used from the
+  /// reception thread.
+  public: std::unique_ptr<zmq::socket_t> subscriberCmdReceiver;
 
   /// \brief Thread the handle access control
   public: std::thread accessControlThread;
