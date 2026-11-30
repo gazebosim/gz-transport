@@ -61,13 +61,147 @@ namespace gz::transport
               responseReceiver(new zmq::socket_t(*context, ZMQ_ROUTER)),
               replier(new zmq::socket_t(*context, ZMQ_ROUTER))
     {
+<<<<<<< HEAD
+=======
+      // Determine implementation first, before creating any resources.
+      std::string gzImpl;
+      if (env("GZ_TRANSPORT_IMPLEMENTATION", gzImpl) && !gzImpl.empty())
+      {
+        std::transform(gzImpl.begin(), gzImpl.end(), gzImpl.begin(), ::tolower);
+        if (gzImpl == "zeromq" || gzImpl == "zenoh")
+          this->gzImplementation = gzImpl;
+        else
+        {
+          std::cerr << "Unrecognized value in GZ_TRANSPORT_IMPLEMENTATION. ["
+                    << gzImpl << "]. Ignoring this value" << std::endl;
+        }
+      }
+
+      // Create resources based on implementation.
+      if (this->gzImplementation == "zeromq")
+      {
+        this->context.reset(new zmq::context_t(1));
+        this->publisher.reset(new zmq::socket_t(*context, ZMQ_PUB));
+        this->subscriber.reset(new zmq::socket_t(*context, ZMQ_SUB));
+        this->requester.reset(new zmq::socket_t(*context, ZMQ_ROUTER));
+        this->responseReceiver.reset(new zmq::socket_t(*context, ZMQ_ROUTER));
+        this->replier.reset(new zmq::socket_t(*context, ZMQ_ROUTER));
+        this->subscriberCmdSender.reset(new zmq::socket_t(*context, ZMQ_PAIR));
+        this->subscriberCmdReceiver.reset(
+          new zmq::socket_t(*context, ZMQ_PAIR));
+      }
+#ifdef HAVE_ZENOH
+      else if (this->gzImplementation == "zenoh")
+      {
+        ZenohConfigSource configSource;
+        auto config = ZenohConfig(configSource);
+        if (this->verbose)
+        {
+          if (configSource == ZenohConfigSource::kFromEnvVariable)
+            std::cout << "Zenoh config loaded from ZENOH_CONFIG" << std::endl;
+          else
+            std::cout << "Zenoh default config loaded" << std::endl;
+        }
+
+        // gz-transport's built-in defaults differ from Zenoh's only in
+        // the SHM pool size (see kDefaultZenohShmPoolSize). A user
+        // supplied ZENOH_CONFIG file is left untouched.
+        if (configSource == ZenohConfigSource::kDefault)
+        {
+          zenoh::ZResult result;
+          config.insert_json5(kZenohShmPoolSizeKey,
+              std::to_string(kDefaultZenohShmPoolSize), &result);
+          if (result != Z_OK)
+          {
+            std::cerr << "Unable to set [" << kZenohShmPoolSizeKey
+                      << "] in the default Zenoh config" << std::endl;
+          }
+        }
+
+        // Apply key=value overrides from GZ_TRANSPORT_ZENOH_CONFIG_OVERRIDE.
+        const char *overrideEnv =
+            std::getenv("GZ_TRANSPORT_ZENOH_CONFIG_OVERRIDE");
+        if (overrideEnv)
+          ApplyZenohConfigOverrides(config, overrideEnv, this->verbose);
+
+        // The SHM threshold is Zenoh's own transport optimization
+        // threshold, read after the file and the overrides so there is a
+        // single knob for both the implicit and the explicit SHM paths.
+        std::size_t shmThreshold = kDefaultZenohShmThreshold;
+        {
+          zenoh::ZResult result;
+          const std::string value = config.get(kZenohShmThresholdKey,
+                                               &result);
+          if (result == Z_OK)
+          {
+            try
+            {
+              shmThreshold = static_cast<std::size_t>(std::stoull(value));
+            }
+            catch (const std::exception &)
+            {
+              std::cerr << "Invalid value [" << value << "] for ["
+                        << kZenohShmThresholdKey << "], using "
+                        << shmThreshold << std::endl;
+            }
+          }
+        }
+
+        // Route Zenoh's internal logs to stderr when RUST_LOG is set
+        // (e.g. RUST_LOG=zenoh_shm=trace to watch shared memory traffic).
+        // No-op otherwise.
+        zenoh::try_init_log_from_env();
+
+        try
+        {
+          this->session = std::make_shared<zenoh::Session>(
+            zenoh::Session::open(std::move(config)));
+        }
+        catch (const zenoh::ZException &e)
+        {
+          // Throw rather than continuing with a null session, which
+          // would cause segfaults downstream. This can happen when
+          // using client mode without a reachable router. Users can
+          // configure connect.timeout_ms in the Zenoh config to wait
+          // for the router to become available.
+          throw gz::transport::Exception(
+            std::string("Failed to open Zenoh session: ") + e.what());
+        }
+
+        // Let the explicit SHM path borrow the session's provider.
+        this->zenohShm.Init(this->session, shmThreshold);
+      }
+#endif
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
     }
 
     /// \brief Initialize security
     public: void SecurityInit();
 
-    /// \brief Handle new secure connections
-    public: void SecurityOnNewConnection();
+    /// \brief Commands applied to the subscriber socket by the reception
+    /// thread.
+    public: enum class SubscriberCmd : char
+    {
+      /// \brief Connect to a publisher address.
+      kConnect,
+      /// \brief Add a topic filter.
+      kSubscribe,
+      /// \brief Remove a topic filter.
+      kUnsubscribe
+    };
+
+    /// \brief Ask the reception thread to apply a command to the subscriber
+    /// socket. ZMQ sockets are not thread safe and the reception thread owns
+    /// the subscriber socket. The caller must hold NodeShared::mutex, which
+    /// also serializes the users of the sender socket.
+    /// \param[in] _cmd The command.
+    /// \param[in] _arg Publisher address for kConnect, or topic filter.
+    public: void SendSubscriberCmd(SubscriberCmd _cmd,
+                                   const std::string &_arg);
+
+    /// \brief Apply all pending subscriber commands. Only called from the
+    /// reception thread.
+    public: void RecvSubscriberCmds();
 
     /// \brief Access control handler for plain security.
     /// This function is designed to be run in a thread.
@@ -109,6 +243,14 @@ namespace gz::transport
 
     /// \brief ZMQ socket to receive service call requests.
     public: std::unique_ptr<zmq::socket_t> replier;
+
+    /// \brief ZMQ socket to send subscriber commands to the reception
+    /// thread. Guarded by NodeShared::mutex.
+    public: std::unique_ptr<zmq::socket_t> subscriberCmdSender;
+
+    /// \brief ZMQ socket to receive subscriber commands. Only used from the
+    /// reception thread.
+    public: std::unique_ptr<zmq::socket_t> subscriberCmdReceiver;
 
     /// \brief Thread the handle access control
     public: std::thread accessControlThread;
