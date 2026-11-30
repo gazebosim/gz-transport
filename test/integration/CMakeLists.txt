@@ -4,6 +4,7 @@ set(tests
   authPubSub.cc
   scopedTopic.cc
   callback_scope_TEST.cc
+  defunctSockets.cc
   statistics.cc
   twoProcsPubSub.cc
   twoProcsPubSubStats.cc
@@ -49,6 +50,7 @@ endforeach()
 set(auxiliary_files
   authPubSubSubscriberInvalid_aux
   fastPub_aux
+  fastPubLoop_aux
   pub_aux
   pub_aux_throttled
   scopedTopicSubscriber_aux
