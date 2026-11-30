@@ -1145,20 +1145,15 @@ void NodeShared::OnNewConnection(const MessagePublisher &_pub)
   if (this->localSubscribers.HasSubscriber(topic) &&
       this->pUuid.compare(procUuid) != 0)
   {
-    // Handle security
-    this->dataPtr->SecurityOnNewConnection();
-
-    // I am not connected to the process.
+    // ZMQ sockets are not thread safe and the reception thread is polling
+    // the subscriber socket, so let that thread connect and subscribe.
     if (!this->connections.HasPublisher(addr))
-      this->dataPtr->subscriber->connect(addr.c_str());
-
-    // Add a new filter for the topic.
-#ifdef GZ_CPPZMQ_POST_4_7_0
-    this->dataPtr->subscriber->set(zmq::sockopt::subscribe, topic);
-#else
-    this->dataPtr->subscriber->setsockopt(ZMQ_SUBSCRIBE,
-        topic.data(), topic.size());
-#endif
+    {
+      this->dataPtr->SendSubscriberCmd(
+        NodeSharedPrivate::SubscriberCmd::kConnect, addr);
+    }
+    this->dataPtr->SendSubscriberCmd(
+      NodeSharedPrivate::SubscriberCmd::kSubscribe, topic);
 
     // Register the new connection with the publisher.
     this->connections.AddPublisher(_pub);
@@ -1176,43 +1171,11 @@ void NodeShared::OnNewConnection(const MessagePublisher &_pub)
         this->localSubscribers.NodeUuids(topic, _pub.MsgTypeName());
     for (const std::string &nodeUuid : handlerNodeUuids)
     {
-<<<<<<< HEAD
       pub.SetNUuid(nodeUuid);
 
       // Send a message to the publisher notify it
       // about all my remoteSubscribers.
       this->dataPtr->msgDiscovery->Register(pub);
-=======
-      // ZMQ sockets are not thread safe and the reception thread is polling
-      // the subscriber socket, so let that thread connect and subscribe.
-      if (!this->connections.HasPublisher(addr))
-      {
-        this->dataPtr->SendSubscriberCmd(
-          NodeSharedPrivate::SubscriberCmd::kConnect, addr);
-      }
-      this->dataPtr->SendSubscriberCmd(
-        NodeSharedPrivate::SubscriberCmd::kSubscribe, topic);
-
-      // Register the new connection with the publisher.
-      this->connections.AddPublisher(_pub);
-
-      if (this->dataPtr->verbose)
-        std::cout << "\t* Connected to [" << addr << "] for data\n";
-
-      MessagePublisher pub(_pub);
-      pub.SetPUuid(this->pUuid);
-
-      // Hack: We use this field to store the PUuid of the topic publisher.
-      pub.SetCtrl(_pub.PUuid());
-
-      std::vector<std::string> handlerNodeUuids =
-          this->localSubscribers.NodeUuids(topic, _pub.MsgTypeName());
-      for (const std::string &nodeUuid : handlerNodeUuids)
-      {
-        pub.SetNUuid(nodeUuid);
-        publishersToRegister.push_back(pub);
-      }
->>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
     }
   }
 }
@@ -1439,7 +1402,6 @@ bool NodeShared::InitializeSockets()
 
     this->dataPtr->requester->set(zmq::sockopt::linger, lingerVal);
     this->dataPtr->requester->set(zmq::sockopt::router_mandatory, routeOn);
-<<<<<<< HEAD
 #else
     char bindEndPoint[1024];
     this->dataPtr->publisher->setsockopt(ZMQ_SNDHWM,
@@ -1477,7 +1439,6 @@ bool NodeShared::InitializeSockets()
     this->dataPtr->requester->setsockopt(ZMQ_ROUTER_MANDATORY, &RouteOn,
       sizeof(RouteOn));
 #endif
-=======
 
     // Inproc pair carrying subscriber commands to the reception thread.
     // Unlimited queues, so a sender holding NodeShared::mutex never blocks.
@@ -1485,13 +1446,19 @@ bool NodeShared::InitializeSockets()
     for (auto *sock : {this->dataPtr->subscriberCmdSender.get(),
                        this->dataPtr->subscriberCmdReceiver.get()})
     {
+#ifdef GZ_CPPZMQ_POST_4_7_0
       sock->set(zmq::sockopt::linger, lingerVal);
       sock->set(zmq::sockopt::sndhwm, 0);
       sock->set(zmq::sockopt::rcvhwm, 0);
+#else
+      const int unlimited = 0;
+      sock->setsockopt(ZMQ_LINGER, &lingerVal, sizeof(lingerVal));
+      sock->setsockopt(ZMQ_SNDHWM, &unlimited, sizeof(unlimited));
+      sock->setsockopt(ZMQ_RCVHWM, &unlimited, sizeof(unlimited));
+#endif
     }
     this->dataPtr->subscriberCmdReceiver->bind(cmdEp);
     this->dataPtr->subscriberCmdSender->connect(cmdEp);
->>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
   catch(const zmq::error_t& ze)
   {
@@ -1694,21 +1661,19 @@ void NodeSharedPrivate::SendSubscriberCmd(SubscriberCmd _cmd,
 {
   try
   {
-<<<<<<< HEAD
-#ifdef GZ_CPPZMQ_POST_4_7_0
-    this->subscriber->set(zmq::sockopt::plain_username, user);
-    this->subscriber->set(zmq::sockopt::plain_password, pass);
-#else
-    this->subscriber->setsockopt(ZMQ_PLAIN_USERNAME, user.c_str(), user.size());
-    this->subscriber->setsockopt(ZMQ_PLAIN_PASSWORD, pass.c_str(), pass.size());
-#endif
-=======
+    zmq::message_t cmdMsg(&_cmd, sizeof(_cmd));
+    zmq::message_t argMsg(_arg.data(), _arg.size());
+
     // Fails only if the sockets were not initialized, in which case there is
     // no reception thread either.
-    if (this->subscriberCmdSender->send(zmq::buffer(&_cmd, sizeof(_cmd)),
+#ifdef GZ_ZMQ_POST_4_3_1
+    if (this->subscriberCmdSender->send(cmdMsg,
           zmq::send_flags::sndmore | zmq::send_flags::dontwait) &&
-        this->subscriberCmdSender->send(zmq::buffer(_arg),
-          zmq::send_flags::dontwait))
+        this->subscriberCmdSender->send(argMsg, zmq::send_flags::dontwait))
+#else
+    if (this->subscriberCmdSender->send(cmdMsg, ZMQ_SNDMORE | ZMQ_DONTWAIT) &&
+        this->subscriberCmdSender->send(argMsg, ZMQ_DONTWAIT))
+#endif
     {
       return;
     }
@@ -1725,30 +1690,52 @@ void NodeSharedPrivate::SendSubscriberCmd(SubscriberCmd _cmd,
 //////////////////////////////////////////////////
 void NodeSharedPrivate::RecvSubscriberCmds()
 {
+  // Returns false if there is no message, when _dontWait is true.
+  auto recvMsg = [this](zmq::message_t &_msg, bool _dontWait) -> bool
+  {
+#ifdef GZ_ZMQ_POST_4_3_1
+    return this->subscriberCmdReceiver->recv(_msg,
+      _dontWait ? zmq::recv_flags::dontwait : zmq::recv_flags::none)
+      .has_value();
+#else
+    return this->subscriberCmdReceiver->recv(&_msg,
+      _dontWait ? ZMQ_DONTWAIT : 0);
+#endif
+  };
+
   zmq::message_t cmd;
   zmq::message_t arg;
   try
   {
-    while (this->subscriberCmdReceiver->recv(cmd, zmq::recv_flags::dontwait))
+    while (recvMsg(cmd, true))
     {
-      if (!this->subscriberCmdReceiver->recv(arg) ||
-          cmd.size() != sizeof(SubscriberCmd))
-      {
+      if (!recvMsg(arg, false) || cmd.size() != sizeof(SubscriberCmd))
         continue;
-      }
 
+      const std::string value(static_cast<const char *>(arg.data()),
+                              arg.size());
       try
       {
-        switch (*cmd.data<SubscriberCmd>())
+        switch (*static_cast<const SubscriberCmd *>(cmd.data()))
         {
           case SubscriberCmd::kConnect:
-            this->subscriber->connect(arg.to_string());
+            this->subscriber->connect(value);
             break;
           case SubscriberCmd::kSubscribe:
-            this->subscriber->set(zmq::sockopt::subscribe, arg.to_string());
+#ifdef GZ_CPPZMQ_POST_4_7_0
+            this->subscriber->set(zmq::sockopt::subscribe, value);
+#else
+            this->subscriber->setsockopt(ZMQ_SUBSCRIBE,
+              value.data(), value.size());
+#endif
             break;
           case SubscriberCmd::kUnsubscribe:
-            this->subscriber->set(zmq::sockopt::unsubscribe, arg.to_string());
+#ifdef GZ_CPPZMQ_POST_4_7_0
+            this->subscriber->set(zmq::sockopt::unsubscribe, value);
+#else
+            this->subscriber->setsockopt(ZMQ_UNSUBSCRIBE,
+              value.data(), value.size());
+#endif
             break;
           default:
             break;
@@ -1765,7 +1752,6 @@ void NodeSharedPrivate::RecvSubscriberCmds()
   {
     std::cerr << "Error receiving subscriber command: " << _error.what()
               << std::endl;
->>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
 }
 
@@ -1787,23 +1773,25 @@ void NodeSharedPrivate::SecurityInit()
 #ifdef GZ_CPPZMQ_POST_4_7_0
     this->publisher->set(zmq::sockopt::plain_server, asPlainSecurityServer);
     this->publisher->set(zmq::sockopt::zap_domain, kGzAuthDomain);
-<<<<<<< HEAD
 #else
     this->publisher->setsockopt(ZMQ_PLAIN_SERVER,
         &asPlainSecurityServer, sizeof(asPlainSecurityServer));
     this->publisher->setsockopt(ZMQ_ZAP_DOMAIN, kGzAuthDomain,
         std::strlen(kGzAuthDomain));
 #endif
-=======
 
     // \todo(anyone): This will cause the subscriber to connect only to secure
     // connections. Would be nice if the subscriber could still connect to
     // unsecure connections. This might require an unsecure and secure
     // subscriber.
     // See issue #74
+#ifdef GZ_CPPZMQ_POST_4_7_0
     this->subscriber->set(zmq::sockopt::plain_username, user);
     this->subscriber->set(zmq::sockopt::plain_password, pass);
->>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
+#else
+    this->subscriber->setsockopt(ZMQ_PLAIN_USERNAME, user.c_str(), user.size());
+    this->subscriber->setsockopt(ZMQ_PLAIN_PASSWORD, pass.c_str(), pass.size());
+#endif
   }
 }
 
@@ -2186,37 +2174,13 @@ bool NodeShared::Unsubscribe(const std::string &_topic,
   // in this node.
   this->RemoveSubscribedTopic(fullyQualifiedTopic, _nUuid);
 
-<<<<<<< HEAD
   // Remove the filter for this topic if I am the last subscriber.
+  // The reception thread applies it, so messages already queued may
+  // still arrive. They are dropped, since there are no handlers left.
   if (!this->localSubscribers.HasSubscriber(fullyQualifiedTopic))
   {
-#ifdef GZ_CPPZMQ_POST_4_7_0
-    this->dataPtr->subscriber->set(
-      zmq::sockopt::unsubscribe, fullyQualifiedTopic);
-#else
-    this->dataPtr->subscriber->setsockopt(
-      ZMQ_UNSUBSCRIBE, fullyQualifiedTopic.data(), fullyQualifiedTopic.size());
-=======
-    // No more susbcribers so remove the topic from the list of subscribed
-    // topics in this node.
-    this->RemoveSubscribedTopic(fullyQualifiedTopic, _nUuid);
-
-    // Remove the filter for this topic if I am the last subscriber.
-    if (this->GzImplementation() == "zeromq")
-    {
-      // The reception thread applies it, so messages already queued may
-      // still arrive. They are dropped, since there are no handlers left.
-      if (!this->localSubscribers.HasSubscriber(fullyQualifiedTopic))
-      {
-        this->dataPtr->SendSubscriberCmd(
-          NodeSharedPrivate::SubscriberCmd::kUnsubscribe, fullyQualifiedTopic);
-      }
-    }
-#ifdef HAVE_ZENOH
-    else if (this->GzImplementation() == "zenoh")
-      this->MaybeRemoveZenohSubscription(fullyQualifiedTopic);
->>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
-#endif
+    this->dataPtr->SendSubscriberCmd(
+      NodeSharedPrivate::SubscriberCmd::kUnsubscribe, fullyQualifiedTopic);
   }
 
   // Notify to the publishers that I am no longer interested in the topic.
