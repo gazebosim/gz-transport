@@ -510,7 +510,9 @@ void NodeShared::RunReceptionTask()
     {
       {static_cast<void*>(*this->dataPtr->subscriber), 0, ZMQ_POLLIN, 0},
       {static_cast<void*>(*this->dataPtr->replier), 0, ZMQ_POLLIN, 0},
-      {static_cast<void*>(*this->dataPtr->responseReceiver), 0, ZMQ_POLLIN, 0}
+      {static_cast<void*>(*this->dataPtr->responseReceiver), 0, ZMQ_POLLIN, 0},
+      {static_cast<void*>(*this->dataPtr->subscriberCmdReceiver), 0,
+        ZMQ_POLLIN, 0}
     };
     try
     {
@@ -529,6 +531,8 @@ void NodeShared::RunReceptionTask()
       this->RecvSrvRequest();
     if (items[2].revents & ZMQ_POLLIN)
       this->RecvSrvResponse();
+    if (items[3].revents & ZMQ_POLLIN)
+      this->dataPtr->RecvSubscriberCmds();
   }
 }
 
@@ -1359,6 +1363,7 @@ void NodeShared::OnNewConnection(const MessagePublisher &_pub)
     if (this->localSubscribers.HasSubscriber(topic) &&
         this->pUuid.compare(procUuid) != 0)
     {
+<<<<<<< HEAD
       // Handle security
       this->dataPtr->SecurityOnNewConnection();
 
@@ -1373,6 +1378,17 @@ void NodeShared::OnNewConnection(const MessagePublisher &_pub)
       this->dataPtr->subscriber->setsockopt(ZMQ_SUBSCRIBE,
           topic.data(), topic.size());
 #endif
+=======
+      // ZMQ sockets are not thread safe and the reception thread is polling
+      // the subscriber socket, so let that thread connect and subscribe.
+      if (!this->connections.HasPublisher(addr))
+      {
+        this->dataPtr->SendSubscriberCmd(
+          NodeSharedPrivate::SubscriberCmd::kConnect, addr);
+      }
+      this->dataPtr->SendSubscriberCmd(
+        NodeSharedPrivate::SubscriberCmd::kSubscribe, topic);
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
 
       // Register the new connection with the publisher.
       this->connections.AddPublisher(_pub);
@@ -1639,6 +1655,7 @@ bool NodeShared::InitializeSockets()
 
     this->dataPtr->requester->set(zmq::sockopt::linger, lingerVal);
     this->dataPtr->requester->set(zmq::sockopt::router_mandatory, routeOn);
+<<<<<<< HEAD
 #else
     char bindEndPoint[1024];
     this->dataPtr->publisher->setsockopt(ZMQ_SNDHWM,
@@ -1676,6 +1693,21 @@ bool NodeShared::InitializeSockets()
     this->dataPtr->requester->setsockopt(ZMQ_ROUTER_MANDATORY, &RouteOn,
       sizeof(RouteOn));
 #endif
+=======
+
+    // Inproc pair carrying subscriber commands to the reception thread.
+    // Unlimited queues, so a sender holding NodeShared::mutex never blocks.
+    std::string cmdEp = "inproc://gz-transport-subscriber-" + this->pUuid;
+    for (auto *sock : {this->dataPtr->subscriberCmdSender.get(),
+                       this->dataPtr->subscriberCmdReceiver.get()})
+    {
+      sock->set(zmq::sockopt::linger, lingerVal);
+      sock->set(zmq::sockopt::sndhwm, 0);
+      sock->set(zmq::sockopt::rcvhwm, 0);
+    }
+    this->dataPtr->subscriberCmdReceiver->bind(cmdEp);
+    this->dataPtr->subscriberCmdSender->connect(cmdEp);
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
   catch(const zmq::error_t& ze)
   {
@@ -1879,18 +1911,12 @@ std::vector<MessagePublisher> NodeShared::HandlerWrapper::Convert(
 }
 
 //////////////////////////////////////////////////
-void NodeSharedPrivate::SecurityOnNewConnection()
+void NodeSharedPrivate::SendSubscriberCmd(SubscriberCmd _cmd,
+    const std::string &_arg)
 {
-  std::string user, pass;
-
-  // Set username and pass if they exist
-  // \todo(anyone): This will cause the subscriber to connect only to secure
-  // connections. Would be nice if the subscriber could still connect to
-  // unsecure connections. This might require an unsecure and secure
-  // subscriber.
-  // See issue #74
-  if (userPass(user, pass))
+  try
   {
+<<<<<<< HEAD
 #ifdef GZ_CPPZMQ_POST_4_7_0
     this->subscriber->set(zmq::sockopt::plain_username, user);
     this->subscriber->set(zmq::sockopt::plain_password, pass);
@@ -1898,6 +1924,70 @@ void NodeSharedPrivate::SecurityOnNewConnection()
     this->subscriber->setsockopt(ZMQ_PLAIN_USERNAME, user.c_str(), user.size());
     this->subscriber->setsockopt(ZMQ_PLAIN_PASSWORD, pass.c_str(), pass.size());
 #endif
+=======
+    // Fails only if the sockets were not initialized, in which case there is
+    // no reception thread either.
+    if (this->subscriberCmdSender->send(zmq::buffer(&_cmd, sizeof(_cmd)),
+          zmq::send_flags::sndmore | zmq::send_flags::dontwait) &&
+        this->subscriberCmdSender->send(zmq::buffer(_arg),
+          zmq::send_flags::dontwait))
+    {
+      return;
+    }
+    std::cerr << "Error sending subscriber command: not connected"
+              << std::endl;
+  }
+  catch(const zmq::error_t &_error)
+  {
+    std::cerr << "Error sending subscriber command: " << _error.what()
+              << std::endl;
+  }
+}
+
+//////////////////////////////////////////////////
+void NodeSharedPrivate::RecvSubscriberCmds()
+{
+  zmq::message_t cmd;
+  zmq::message_t arg;
+  try
+  {
+    while (this->subscriberCmdReceiver->recv(cmd, zmq::recv_flags::dontwait))
+    {
+      if (!this->subscriberCmdReceiver->recv(arg) ||
+          cmd.size() != sizeof(SubscriberCmd))
+      {
+        continue;
+      }
+
+      try
+      {
+        switch (*cmd.data<SubscriberCmd>())
+        {
+          case SubscriberCmd::kConnect:
+            this->subscriber->connect(arg.to_string());
+            break;
+          case SubscriberCmd::kSubscribe:
+            this->subscriber->set(zmq::sockopt::subscribe, arg.to_string());
+            break;
+          case SubscriberCmd::kUnsubscribe:
+            this->subscriber->set(zmq::sockopt::unsubscribe, arg.to_string());
+            break;
+          default:
+            break;
+        }
+      }
+      catch(const zmq::error_t &_error)
+      {
+        std::cerr << "Error applying subscriber command: " << _error.what()
+                  << std::endl;
+      }
+    }
+  }
+  catch(const zmq::error_t &_error)
+  {
+    std::cerr << "Error receiving subscriber command: " << _error.what()
+              << std::endl;
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
 }
 
@@ -1923,12 +2013,23 @@ void NodeSharedPrivate::SecurityInit()
 #ifdef GZ_CPPZMQ_POST_4_7_0
     this->publisher->set(zmq::sockopt::plain_server, asPlainSecurityServer);
     this->publisher->set(zmq::sockopt::zap_domain, kGzAuthDomain);
+<<<<<<< HEAD
 #else
     this->publisher->setsockopt(ZMQ_PLAIN_SERVER,
         &asPlainSecurityServer, sizeof(asPlainSecurityServer));
     this->publisher->setsockopt(ZMQ_ZAP_DOMAIN, kGzAuthDomain,
         std::strlen(kGzAuthDomain));
 #endif
+=======
+
+    // \todo(anyone): This will cause the subscriber to connect only to secure
+    // connections. Would be nice if the subscriber could still connect to
+    // unsecure connections. This might require an unsecure and secure
+    // subscriber.
+    // See issue #74
+    this->subscriber->set(zmq::sockopt::plain_username, user);
+    this->subscriber->set(zmq::sockopt::plain_password, pass);
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
   }
 }
 
@@ -2498,8 +2599,11 @@ bool NodeShared::Unsubscribe(const std::string &_topic,
     // Remove the filter for this topic if I am the last subscriber.
     if (this->GzImplementation() == "zeromq")
     {
+      // The reception thread applies it, so messages already queued may
+      // still arrive. They are dropped, since there are no handlers left.
       if (!this->localSubscribers.HasSubscriber(fullyQualifiedTopic))
       {
+<<<<<<< HEAD
 #ifdef GZ_CPPZMQ_POST_4_7_0
         this->dataPtr->subscriber->set(
           zmq::sockopt::unsubscribe, fullyQualifiedTopic);
@@ -2508,6 +2612,10 @@ bool NodeShared::Unsubscribe(const std::string &_topic,
           ZMQ_UNSUBSCRIBE, fullyQualifiedTopic.data(),
           fullyQualifiedTopic.size());
 #endif
+=======
+        this->dataPtr->SendSubscriberCmd(
+          NodeSharedPrivate::SubscriberCmd::kUnsubscribe, fullyQualifiedTopic);
+>>>>>>> d6d21ec (Only touch the ZMQ subscriber socket from the reception thread (#1007))
       }
     }
 #ifdef HAVE_ZENOH
