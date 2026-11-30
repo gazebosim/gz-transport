@@ -818,7 +818,7 @@ bool WaitFor(const std::function<bool()> &_cond,
 //////////////////////////////////////////////////
 /// \brief Pause while playback waits for the next message. That message must
 /// not be published until playback resumes.
-TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(PauseWhileWaiting))
+TEST(playback, IGN_UTILS_TEST_DISABLED_ON_MAC(PauseWhileWaiting))
 {
   const std::string topic = "/pause_while_waiting";
   const std::string logName = (std::filesystem::temp_directory_path() /
