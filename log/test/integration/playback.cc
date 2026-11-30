@@ -920,7 +920,11 @@ TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(SeekPastEnd))
     ASSERT_TRUE(WaitFor([&received]{return received == 1;},
       std::chrono::milliseconds(1500)));
 
+    // The position doesn't change.
+    const auto timeBeforeSeek = handle->CurrentTime();
     handle->Seek(std::chrono::seconds(100));
+    EXPECT_EQ(timeBeforeSeek, handle->CurrentTime());
+
     handle->WaitUntilFinished();
     EXPECT_TRUE(WaitFor([&received]{return received == 2;},
       std::chrono::milliseconds(1000)));

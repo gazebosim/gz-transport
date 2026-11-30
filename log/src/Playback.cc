@@ -157,6 +157,15 @@ class PlaybackHandle::Implementation
   public: bool WaitUntil(std::unique_lock<std::mutex> &_lock,
                          const std::chrono::nanoseconds &_targetTime);
 
+  /// \brief Publish a message. The publishers map is read only once
+  /// playback starts, so this doesn't need a lock.
+  /// \param[in] _topic Topic of the message.
+  /// \param[in] _type Message type.
+  /// \param[in] _data Serialized message.
+  public: void PublishMessage(const std::string &_topic,
+                              const std::string &_type,
+                              const std::string &_data);
+
   /// \brief Pauses the playback
   public: void Pause();
 
@@ -588,14 +597,31 @@ void PlaybackHandle::Implementation::StartPlayback()
         // Publish without the lock, so the other calls are not starved when
         // playing back as fast as possible.
         lk.unlock();
-        LDBG("publishing\n");
-        this->publishers[topic][type].PublishRaw(data, type);
+        this->PublishMessage(topic, type, data);
         lk.lock();
       }
       this->finished = true;
       lk.unlock();
       this->stateConditionVariable.notify_all();
   });
+}
+
+//////////////////////////////////////////////////
+void PlaybackHandle::Implementation::PublishMessage(const std::string &_topic,
+    const std::string &_type, const std::string &_data)
+{
+  const auto topicIt = this->publishers.find(_topic);
+  if (topicIt != this->publishers.end())
+  {
+    const auto pubIt = topicIt->second.find(_type);
+    if (pubIt != topicIt->second.end())
+    {
+      LDBG("publishing\n");
+      pubIt->second.PublishRaw(_data, _type);
+      return;
+    }
+  }
+  LERR("No publisher for [" << _topic << "] [" << _type << "]\n");
 }
 
 //////////////////////////////////////////////////
@@ -644,6 +670,11 @@ void PlaybackHandle::Implementation::Seek(
   const QualifiedTimeRange timeRange(beginTime, endTime);
   {
     std::lock_guard<std::mutex> lk(this->stateMutex);
+    if (this->finished)
+    {
+      LWRN("Seek can't be called after playback finished.\n");
+      return;
+    }
     Batch newBatch = this->logFile->QueryMessages(
         TopicList::Create(this->trackedTopics, timeRange));
     Batch::iterator newIter = newBatch.begin();
