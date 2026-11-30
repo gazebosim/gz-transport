@@ -1,7 +1,7 @@
 name: PR Metadata Validation
 on:
   pull_request:
-    branches: [main]
+    branches: [main, gz-transport15]
     # labeled/unlabeled re-run the check when the no-changelog label changes
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
