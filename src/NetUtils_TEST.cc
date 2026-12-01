@@ -35,6 +35,49 @@ TEST(NetUtilsTest, username)
 }
 
 //////////////////////////////////////////////////
+/// \brief Check the isPrivateIP() function.
+TEST(NetUtilsTest, isPrivateIP)
+{
+  // 10.0.0.0/8 (RFC 1918)
+  EXPECT_TRUE(transport::isPrivateIP("10.0.0.0"));
+  EXPECT_TRUE(transport::isPrivateIP("10.0.0.1"));
+  EXPECT_TRUE(transport::isPrivateIP("10.255.255.255"));
+  EXPECT_FALSE(transport::isPrivateIP("9.255.255.255"));
+  EXPECT_FALSE(transport::isPrivateIP("11.0.0.0"));
+
+  // 172.16.0.0/12 (RFC 1918)
+  EXPECT_FALSE(transport::isPrivateIP("172.15.255.255"));
+  EXPECT_TRUE(transport::isPrivateIP("172.16.0.0"));
+  EXPECT_TRUE(transport::isPrivateIP("172.17.0.1"));
+  EXPECT_TRUE(transport::isPrivateIP("172.31.255.255"));
+  EXPECT_FALSE(transport::isPrivateIP("172.32.0.0"));
+
+  // 192.168.0.0/16 (RFC 1918)
+  EXPECT_FALSE(transport::isPrivateIP("192.167.255.255"));
+  EXPECT_TRUE(transport::isPrivateIP("192.168.0.0"));
+  EXPECT_TRUE(transport::isPrivateIP("192.168.1.1"));
+  EXPECT_TRUE(transport::isPrivateIP("192.168.255.255"));
+  EXPECT_FALSE(transport::isPrivateIP("192.169.0.0"));
+
+  // 169.254.0.0/16 (RFC 3927 link-local)
+  EXPECT_FALSE(transport::isPrivateIP("169.253.255.255"));
+  EXPECT_TRUE(transport::isPrivateIP("169.254.0.0"));
+  EXPECT_TRUE(transport::isPrivateIP("169.254.169.254"));
+  EXPECT_TRUE(transport::isPrivateIP("169.254.255.255"));
+  EXPECT_FALSE(transport::isPrivateIP("169.255.0.0"));
+
+  // Public, loopback, and invalid inputs
+  EXPECT_FALSE(transport::isPrivateIP("8.8.8.8"));
+  EXPECT_FALSE(transport::isPrivateIP("1.1.1.1"));
+  EXPECT_FALSE(transport::isPrivateIP("127.0.0.1"));
+  EXPECT_FALSE(transport::isPrivateIP("192.168"));
+  EXPECT_FALSE(transport::isPrivateIP("192.168.1.999"));
+  EXPECT_FALSE(transport::isPrivateIP("not_an_ip"));
+  EXPECT_FALSE(transport::isPrivateIP(""));
+  EXPECT_FALSE(transport::isPrivateIP(nullptr));
+}
+
+//////////////////////////////////////////////////
 int main(int argc, char **argv)
 {
   ::testing::InitGoogleTest(&argc, argv);
