@@ -26,6 +26,7 @@
   #include <net/if.h>
   #include <netdb.h>
   #include <pwd.h>
+  #include <sys/socket.h>
   #include <unistd.h>
 #endif
 
@@ -191,22 +192,25 @@ inline namespace GZ_TRANSPORT_VERSION_NAMESPACE
       // We don't want to return multiple subinterfaces, as you won't be able
       // to join the multicast group in all of them (using IP_ADD_MEMBERSHIP).
       // All the subinterfaces share the same SIOCGIFINDEX.
-      struct ifreq ifIdx;
-      memset(&ifIdx, 0, sizeof(struct ifreq));
-      strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
-      // cppcheck-suppress ConfigurationNotChecked
-      if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
+      if (sockfd != -1)
       {
-        std::cerr << "Error requesting SIOCGIFINDEX for ["
-                  << ifa->ifa_name << "]" << std::endl;
-        continue;
+        struct ifreq ifIdx;
+        memset(&ifIdx, 0, sizeof(struct ifreq));
+        strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
+        // cppcheck-suppress ConfigurationNotChecked
+        if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
+        {
+          std::cerr << "Error requesting SIOCGIFINDEX for ["
+                    << ifa->ifa_name << "]" << std::endl;
+          continue;
+        }
+
+        // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
+        if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
+          continue;
+
+        realIdx.insert(ifIdx.ifr_ifindex);
       }
-
-      // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
-      if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
-        continue;
-
-      realIdx.insert(ifIdx.ifr_ifindex);
 #endif
 
       if (getnameinfo(ifa->ifa_addr, salen, ip_, sizeof(ip_), nullptr, 0,
@@ -236,6 +240,10 @@ inline namespace GZ_TRANSPORT_VERSION_NAMESPACE
         result.push_back(interface);
       }
     }
+#if defined(SIOCGIFINDEX)
+    if (sockfd != -1)
+      close(sockfd);
+#endif
     freeifaddrs(ifp);
     if (result.empty())
     {
