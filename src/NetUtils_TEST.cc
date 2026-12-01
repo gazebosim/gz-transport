@@ -35,12 +35,6 @@ TEST(NetUtilsTest, username)
 }
 
 //////////////////////////////////////////////////
-<<<<<<< HEAD
-int main(int argc, char **argv)
-{
-  ::testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
-=======
 /// \brief Check the isPrivateIP() function.
 TEST(NetUtilsTest, isPrivateIP)
 {
@@ -81,5 +75,11 @@ TEST(NetUtilsTest, isPrivateIP)
   EXPECT_FALSE(transport::isPrivateIP("not_an_ip"));
   EXPECT_FALSE(transport::isPrivateIP(""));
   EXPECT_FALSE(transport::isPrivateIP(nullptr));
->>>>>>> ad1db2b (Add missing subnet to isPrivateIP function (#1031))
+}
+
+//////////////////////////////////////////////////
+int main(int argc, char **argv)
+{
+  ::testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
 }
