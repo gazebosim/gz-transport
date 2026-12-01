@@ -18,6 +18,7 @@
 
 #ifdef _WIN32
   #include <Winsock2.h>
+  #include <Ws2tcpip.h>
   #include <iphlpapi.h>
   #include <windows.h>
   #include <Lmcons.h>
@@ -31,6 +32,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -87,6 +89,30 @@ bool preferredPublicIP(std::string &_ip)
   if (std::find(interfaces.begin(), interfaces.end(), hostIP) ==
         interfaces.end())
   {
+<<<<<<< HEAD
+=======
+    if (_ip == nullptr)
+      return false;
+
+    struct in_addr addr;
+    if (inet_pton(AF_INET, _ip, &addr) != 1)
+      return false;
+
+    const uint32_t ip = ntohl(addr.s_addr);
+    // 10.0.0.0/8 (RFC 1918)
+    if ((ip & 0xFF000000u) == 0x0A000000u)
+      return true;
+    // 172.16.0.0/12 (RFC 1918)
+    if ((ip & 0xFFF00000u) == 0xAC100000u)
+      return true;
+    // 192.168.0.0/16 (RFC 1918)
+    if ((ip & 0xFFFF0000u) == 0xC0A80000u)
+      return true;
+    // 169.254.0.0/16 (RFC 3927 link-local)
+    if ((ip & 0xFFFF0000u) == 0xA9FE0000u)
+      return true;
+
+>>>>>>> ad1db2b (Add missing subnet to isPrivateIP function (#1031))
     return false;
   }
 
