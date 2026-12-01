@@ -174,7 +174,6 @@ std::vector<std::string> determineInterfaces()
   std::unordered_set<int> realIdx = {};
 #endif
 
-<<<<<<< HEAD
   for (ifa = ifp; ifa; ifa = ifa->ifa_next)
   {
     char ip_[200];
@@ -187,154 +186,6 @@ std::vector<std::string> determineInterfaces()
     else if (ifa->ifa_addr->sa_family == AF_INET6)
       salen = sizeof(struct sockaddr_in6);
     // Unknown family.
-=======
-    for (ifa = ifp; ifa; ifa = ifa->ifa_next)
-    {
-      char ip_[200];
-      socklen_t salen;
-      std::string interface;
-      if (!ifa->ifa_addr)
-        continue;  // evidently this interface has no ip address
-      if (ifa->ifa_addr->sa_family == AF_INET)
-        salen = sizeof(struct sockaddr_in);
-      else if (ifa->ifa_addr->sa_family == AF_INET6)
-        salen = sizeof(struct sockaddr_in6);
-      // Unknown family.
-      else
-        continue;
-
-#if defined(SIOCGIFINDEX)
-      // We don't want to return multiple subinterfaces, as you won't be able
-      // to join the multicast group in all of them (using IP_ADD_MEMBERSHIP).
-      // All the subinterfaces share the same SIOCGIFINDEX.
-      if (sockfd != -1)
-      {
-        struct ifreq ifIdx;
-        memset(&ifIdx, 0, sizeof(struct ifreq));
-        strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
-        // cppcheck-suppress ConfigurationNotChecked
-        if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
-        {
-          std::cerr << "Error requesting SIOCGIFINDEX for ["
-                    << ifa->ifa_name << "]" << std::endl;
-          continue;
-        }
-
-        // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
-        if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
-          continue;
-
-        realIdx.insert(ifIdx.ifr_ifindex);
-      }
-#endif
-
-      if (getnameinfo(ifa->ifa_addr, salen, ip_, sizeof(ip_), nullptr, 0,
-                      NI_NUMERICHOST) < 0)
-      {
-        std::cerr << "getnameinfo couldn't get the ip of interface "
-                  << ifa->ifa_name << std::endl;
-        continue;
-      }
-      // prefer non-loopback IPs
-      if (!strcmp("127.0.0.1", ip_) || strchr(ip_, ':'))
-        continue;  // ignore loopback unless we have no other choice
-      // Does not support multicast.
-      if (!(ifa->ifa_flags & IFF_MULTICAST))
-        continue;
-      // Is not running.
-      if (!(ifa->ifa_flags & IFF_UP))
-        continue;
-      // Any other interface.
-      interface = std::string(ip_);
-
-      // Add the new interface if it's new and unique.
-      if (!interface.empty() &&
-          std::find(std::begin(result), std::end(result),
-            interface) == std::end(result))
-      {
-        result.push_back(interface);
-      }
-    }
-#if defined(SIOCGIFINDEX)
-    if (sockfd != -1)
-      close(sockfd);
-#endif
-    freeifaddrs(ifp);
-    if (result.empty())
-    {
-      std::cerr <<
-        "Couldn't find a preferred IP via the getifaddrs() call; "
-        "I'm assuming that your IP "
-        "address is 127.0.0.1.  This should work for local processes, "
-        "but will almost certainly not work if you have remote processes."
-        "Report to the disc-zmq development team to seek a fix." << std::endl;
-      return {"127.0.0.1"};
-    }
-    return result;
-#elif defined(_WIN32)
-    std::vector<std::string> result;
-    // Establish our default return value, in case everything below fails.
-    std::string ret_addr("127.0.0.1");
-    // Look up our address.
-    ULONG outBufLen = 0;
-    PIP_ADAPTER_ADDRESSES addrs = NULL;
-    // Not sure whether these are the right flags, but they work for
-    // me on Windows 7
-    ULONG flags = (GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                   GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_FRIENDLY_NAME);
-    // The first time, it'll fail; we're asking how much space is needed to
-    // store the result.
-    GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &outBufLen);
-    // Allocate the required space.
-    addrs = new IP_ADAPTER_ADDRESSES[outBufLen];
-    ULONG ret;
-    // Now the call should succeed.
-    if ((ret = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &outBufLen)) ==
-      NO_ERROR)
-    {
-      // Iterate over all returned adapters, arbitrarily sticking with the
-      // last non-loopback one that we find.
-      for (PIP_ADAPTER_ADDRESSES curr = addrs; curr; curr = curr->Next)
-      {
-        // This adapter does not support multicast.
-        if (curr->Flags & IP_ADAPTER_NO_MULTICAST)
-          continue;
-
-        // The interface is not running.
-        if (curr->OperStatus != IfOperStatusUp)
-          continue;
-
-        // Iterate over all unicast addresses for this adapter
-        for (PIP_ADAPTER_UNICAST_ADDRESS unicast = curr->FirstUnicastAddress;
-             unicast; unicast = unicast->Next)
-        {
-          // Cast to get an IPv4 numeric address (the AF_INET flag used above
-          // ensures that we're only going to get IPv4 address here).
-          sockaddr_in* sockaddress =
-            reinterpret_cast<sockaddr_in*>(unicast->Address.lpSockaddr);
-          // Make it a dotted quad
-          char ipv4_str[3*4+3+1];
-          gz_sprintf(ipv4_str, "%d.%d.%d.%d",
-            sockaddress->sin_addr.S_un.S_un_b.s_b1,
-            sockaddress->sin_addr.S_un.S_un_b.s_b2,
-            sockaddress->sin_addr.S_un.S_un_b.s_b3,
-            sockaddress->sin_addr.S_un.S_un_b.s_b4);
-          // Ignore loopback address (that's our default anyway)
-          if (!strcmp(ipv4_str, "127.0.0.1"))
-            continue;
-          ret_addr = ipv4_str;
-
-          // Add the new interface if it's new and unique.
-          if (!ret_addr.empty() &&
-          std::find(std::begin(result),
-                    std::end(result), ret_addr) == std::end(result))
-          {
-            result.push_back(std::string(ret_addr));
-          }
-        }
-      }
-    }
->>>>>>> ec02af1 (Fix socket leak in determineInterfaces (#1030))
     else
       continue;
 
@@ -342,22 +193,25 @@ std::vector<std::string> determineInterfaces()
     // We don't want to return multiple subinterfaces, as you won't be able
     // to join the multicast group in all of them (using IP_ADD_MEMBERSHIP).
     // All the subinterfaces share the same SIOCGIFINDEX.
-    struct ifreq ifIdx;
-    memset(&ifIdx, 0, sizeof(struct ifreq));
-    strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
-    // cppcheck-suppress ConfigurationNotChecked
-    if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
+    if (sockfd != -1)
     {
-      std::cerr << "Error requesting SIOCGIFINDEX for ["
-                << ifa->ifa_name << "]" << std::endl;
-      continue;
+      struct ifreq ifIdx;
+      memset(&ifIdx, 0, sizeof(struct ifreq));
+      strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
+      // cppcheck-suppress ConfigurationNotChecked
+      if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
+      {
+        std::cerr << "Error requesting SIOCGIFINDEX for ["
+                  << ifa->ifa_name << "]" << std::endl;
+        continue;
+      }
+
+      // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
+      if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
+        continue;
+
+      realIdx.insert(ifIdx.ifr_ifindex);
     }
-
-    // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
-    if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
-      continue;
-
-    realIdx.insert(ifIdx.ifr_ifindex);
 #endif
 
     if (getnameinfo(ifa->ifa_addr, salen, ip_, sizeof(ip_), nullptr, 0,
@@ -387,6 +241,10 @@ std::vector<std::string> determineInterfaces()
       result.push_back(interface);
     }
   }
+#if defined(SIOCGIFINDEX)
+  if (sockfd != -1)
+    close(sockfd);
+#endif
   freeifaddrs(ifp);
   if (result.empty())
   {
