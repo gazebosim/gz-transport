@@ -34,7 +34,7 @@ namespace gz::transport
   /// roscpp/src/libros/network.cpp
   /// \param[in] _ip Input IP address.
   /// \return true if the IP address is private.
-  bool isPrivateIP(const char *_ip);
+  bool GZ_TRANSPORT_VISIBLE isPrivateIP(const char *_ip);
 
   /// \brief Determine if an IP is private.
   /// \param[in] _hostname Hostname
