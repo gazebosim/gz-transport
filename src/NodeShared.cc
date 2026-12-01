@@ -53,6 +53,20 @@ using namespace std::chrono_literals;
 
 const char kGzAuthDomain[] = "gz-auth";
 
+// TCP keepalive on the publisher socket. A subscriber whose host goes away
+// without closing the connection (power loss, cable, crash of the network)
+// stops answering the probes, and the kernel closes the connection about
+// kTcpKeepaliveIdleSec + kTcpKeepaliveCnt * kTcpKeepaliveIntvlSec seconds
+// after the last traffic. The publisher socket then reports the
+// unsubscription, so HasConnections() turns false. The probes only run while
+// the connection is idle: with unacknowledged data in flight, the kernel's
+// retransmission timeout applies instead (about 15 minutes on Linux).
+// ZMQ_TCP_MAXRT would shorten it, but on Linux it also cuts a subscriber that
+// is only paused (e.g. in a debugger) once its receive window is full.
+constexpr int kTcpKeepaliveIdleSec = 10;
+constexpr int kTcpKeepaliveIntvlSec = 2;
+constexpr int kTcpKeepaliveCnt = 3;
+
 // Enum that encapsulates the possible values for ZeroMQ's setsocketopt
 // for ZMQ_PLAIN_SERVER. A value of 1 enables
 // plain authentication server, and a value of 0 disables.
@@ -1357,6 +1371,22 @@ bool NodeShared::InitializeSockets()
 
     int lingerVal = 0;
     this->dataPtr->publisher->set(zmq::sockopt::linger, lingerVal);
+
+    // Detect peers whose host went away without closing the connection. On
+    // the publisher side, the accepted connections inherit these options and
+    // the subscription of a vanished subscriber is removed. On the
+    // subscriber side, a connection that the publisher already closed (e.g.
+    // after a network outage) is detected too, so ZeroMQ reconnects and sends
+    // the subscriptions again. Without it, the subscriber would wait forever
+    // on a connection that only it still considers open.
+    for (auto *sock : {this->dataPtr->publisher.get(),
+                       this->dataPtr->subscriber.get()})
+    {
+      sock->set(zmq::sockopt::tcp_keepalive, 1);
+      sock->set(zmq::sockopt::tcp_keepalive_idle, kTcpKeepaliveIdleSec);
+      sock->set(zmq::sockopt::tcp_keepalive_intvl, kTcpKeepaliveIntvlSec);
+      sock->set(zmq::sockopt::tcp_keepalive_cnt, kTcpKeepaliveCnt);
+    }
 
     // Set the capacity of the buffer for receiving messages.
     int rcvQueueVal = this->dataPtr->NonNegativeEnvVar(
