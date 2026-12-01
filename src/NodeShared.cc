@@ -933,38 +933,21 @@ void NodeShared::RecvSrvResponse()
     }
 
     hasHandler =
-<<<<<<< HEAD
       this->requests.Handler(topic, nodeUuid, reqUuid, reqHandlerPtr);
-=======
-      this->dataPtr->requests.Handler(topic, nodeUuid, reqUuid, reqHandlerPtr);
     if (hasHandler)
     {
-      if (!this->dataPtr->requests.RemoveHandler(topic, nodeUuid, reqUuid))
+      if (!this->requests.RemoveHandler(topic, nodeUuid, reqUuid))
       {
         std::cerr << "NodeShared::RecvSrvResponse(): "
                   << "Error removing request handler" << std::endl;
       }
     }
->>>>>>> 58a2d63 (Remove request handler before NotifyResult in RecvSrvResponse (#1038))
   }
 
   if (hasHandler)
   {
     // Notify the result.
     reqHandlerPtr->NotifyResult(rep, result);
-<<<<<<< HEAD
-
-    // Remove the handler.
-    std::lock_guard<std::recursive_mutex> lock(this->mutex);
-    {
-      if (!this->requests.RemoveHandler(topic, nodeUuid, reqUuid))
-      {
-        std::cerr << "NodeShare::RecvSrvResponse(): "
-                  << "Error removing request handler" << std::endl;
-      }
-    }
-=======
->>>>>>> 58a2d63 (Remove request handler before NotifyResult in RecvSrvResponse (#1038))
   }
   else
   {
