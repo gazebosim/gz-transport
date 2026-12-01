@@ -909,7 +909,7 @@ TEST(playback, IGN_UTILS_TEST_DISABLED_ON_MAC(PauseWhileWaiting))
 /// \brief Seek while playback waits for the next message. Playback must
 /// continue from the new position right away, not when the message it was
 /// waiting for was due.
-TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(SeekWhileWaiting))
+TEST(playback, IGN_UTILS_TEST_DISABLED_ON_MAC(SeekWhileWaiting))
 {
   const std::string topic = "/seek_while_waiting";
   const std::string logName = TempLogName("SeekWhileWaiting");
@@ -957,7 +957,7 @@ TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(SeekWhileWaiting))
 
 //////////////////////////////////////////////////
 /// \brief Seek past the last message. The playback position doesn't change.
-TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(SeekPastEnd))
+TEST(playback, IGN_UTILS_TEST_DISABLED_ON_MAC(SeekPastEnd))
 {
   const std::string topic = "/seek_past_end";
   const std::string logName = TempLogName("SeekPastEnd");
