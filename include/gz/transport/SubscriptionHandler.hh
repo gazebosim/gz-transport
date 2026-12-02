@@ -229,7 +229,7 @@ namespace gz::transport
     }
 
     // Documentation inherited.
-    public: std::string TypeName()
+    public: std::string TypeName() override
     {
       return std::string(T().GetTypeName());
     }
@@ -257,7 +257,7 @@ namespace gz::transport
 
     // Documentation inherited.
     public: bool RunLocalCallback(const ProtoMsg &_msg,
-                                  const MessageInfo &_info)
+                                  const MessageInfo &_info) override
     {
       // No callback stored.
       if (!this->cb)
@@ -364,7 +364,7 @@ namespace gz::transport
     }
 
     // Documentation inherited.
-    public: std::string TypeName()
+    public: std::string TypeName() override
     {
       return kGenericMessageType;
     }
@@ -392,7 +392,7 @@ namespace gz::transport
 
     // Documentation inherited.
     public: bool RunLocalCallback(const ProtoMsg &_msg,
-                                  const MessageInfo &_info)
+                                  const MessageInfo &_info) override
     {
       // No callback stored.
       if (!this->cb)
