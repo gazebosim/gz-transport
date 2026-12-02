@@ -18,6 +18,7 @@
 
 #ifdef _WIN32
   #include <Winsock2.h>
+  #include <Ws2tcpip.h>
   #include <iphlpapi.h>
   #include <windows.h>
   #include <Lmcons.h>
@@ -26,10 +27,12 @@
   #include <net/if.h>
   #include <netdb.h>
   #include <pwd.h>
+  #include <sys/socket.h>
   #include <unistd.h>
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -93,9 +96,28 @@ inline namespace GZ_TRANSPORT_VERSION_NAMESPACE
   //////////////////////////////////////////////////
   bool isPrivateIP(const char *_ip)
   {
-    bool b = !strncmp("192.168", _ip, 7) || !strncmp("10.", _ip, 3) ||
-             !strncmp("169.254", _ip, 7);
-    return b;
+    if (_ip == nullptr)
+      return false;
+
+    struct in_addr addr;
+    if (inet_pton(AF_INET, _ip, &addr) != 1)
+      return false;
+
+    const uint32_t ip = ntohl(addr.s_addr);
+    // 10.0.0.0/8 (RFC 1918)
+    if ((ip & 0xFF000000u) == 0x0A000000u)
+      return true;
+    // 172.16.0.0/12 (RFC 1918)
+    if ((ip & 0xFFF00000u) == 0xAC100000u)
+      return true;
+    // 192.168.0.0/16 (RFC 1918)
+    if ((ip & 0xFFFF0000u) == 0xC0A80000u)
+      return true;
+    // 169.254.0.0/16 (RFC 3927 link-local)
+    if ((ip & 0xFFFF0000u) == 0xA9FE0000u)
+      return true;
+
+    return false;
   }
 
   //////////////////////////////////////////////////
@@ -191,22 +213,25 @@ inline namespace GZ_TRANSPORT_VERSION_NAMESPACE
       // We don't want to return multiple subinterfaces, as you won't be able
       // to join the multicast group in all of them (using IP_ADD_MEMBERSHIP).
       // All the subinterfaces share the same SIOCGIFINDEX.
-      struct ifreq ifIdx;
-      memset(&ifIdx, 0, sizeof(struct ifreq));
-      strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
-      // cppcheck-suppress ConfigurationNotChecked
-      if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
+      if (sockfd != -1)
       {
-        std::cerr << "Error requesting SIOCGIFINDEX for ["
-                  << ifa->ifa_name << "]" << std::endl;
-        continue;
+        struct ifreq ifIdx;
+        memset(&ifIdx, 0, sizeof(struct ifreq));
+        strncpy(ifIdx.ifr_name, ifa->ifa_name, IFNAMSIZ-1);
+        // cppcheck-suppress ConfigurationNotChecked
+        if (ioctl(sockfd, SIOCGIFINDEX, &ifIdx) < 0)
+        {
+          std::cerr << "Error requesting SIOCGIFINDEX for ["
+                    << ifa->ifa_name << "]" << std::endl;
+          continue;
+        }
+
+        // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
+        if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
+          continue;
+
+        realIdx.insert(ifIdx.ifr_ifindex);
       }
-
-      // If we already have the same SIOCGIFINDEX, ignore it (subinterface).
-      if (realIdx.find(ifIdx.ifr_ifindex) != realIdx.end())
-        continue;
-
-      realIdx.insert(ifIdx.ifr_ifindex);
 #endif
 
       if (getnameinfo(ifa->ifa_addr, salen, ip_, sizeof(ip_), nullptr, 0,
@@ -236,6 +261,10 @@ inline namespace GZ_TRANSPORT_VERSION_NAMESPACE
         result.push_back(interface);
       }
     }
+#if defined(SIOCGIFINDEX)
+    if (sockfd != -1)
+      close(sockfd);
+#endif
     freeifaddrs(ifp);
     if (result.empty())
     {
