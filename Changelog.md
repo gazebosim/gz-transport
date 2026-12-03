@@ -1,5 +1,25 @@
 ## Gazebo Transport 13.X
 
+### Gazebo Transport 13.7.1 (2026-12-03)
+
+1. Remove request handler before NotifyResult in RecvSrvResponse
+    * [Pull request #1043](https://github.com/gazebosim/gz-transport/pull/1043)
+
+1. Add missing subnet to isPrivateIP function
+    * [Pull request #1040](https://github.com/gazebosim/gz-transport/pull/1040)
+
+1. Fix socket leak in determineInterfaces
+    * [Pull request #1036](https://github.com/gazebosim/gz-transport/pull/1036)
+
+1. Let Seek interrupt the playback wait and fix the playback position race
+    * [Pull request #1033](https://github.com/gazebosim/gz-transport/pull/1033)
+
+1. Only touch the ZMQ subscriber socket from the reception thread
+    * [Pull request #1027](https://github.com/gazebosim/gz-transport/pull/1027)
+
+1. Fix Recorder and Playback thread synchronization
+    * [Pull request #1023](https://github.com/gazebosim/gz-transport/pull/1023)
+
 ### Gazebo Transport 13.7.0 (2026-11-18)
 
 1. Python: release the GIL while a service request waits
