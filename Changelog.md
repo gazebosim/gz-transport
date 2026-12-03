@@ -1,5 +1,25 @@
 ## Gazebo Transport 11.X
 
+### Gazebo Transport 11.4.4 (2026-12-03)
+
+1. Remove request handler before NotifyResult in RecvSrvResponse
+    * [Pull request #1044](https://github.com/gazebosim/gz-transport/pull/1044)
+
+1. Add missing subnet to isPrivateIP function
+    * [Pull request #1041](https://github.com/gazebosim/gz-transport/pull/1041)
+
+1. Fix socket leak in determineInterfaces
+    * [Pull request #1037](https://github.com/gazebosim/gz-transport/pull/1037)
+
+1. Let Seek interrupt the playback wait and fix the playback position race
+    * [Pull request #1034](https://github.com/gazebosim/gz-transport/pull/1034)
+
+1. Only touch the ZMQ subscriber socket from the reception thread
+    * [Pull request #1028](https://github.com/gazebosim/gz-transport/pull/1028)
+
+1. Fix Recorder and Playback thread synchronization
+    * [Pull request #1024](https://github.com/gazebosim/gz-transport/pull/1024)
+
 ### Gazebo Transport 11.4.3 (2026-11-18)
 
 1. Don't die of SIGPIPE when discovery sockets fail
