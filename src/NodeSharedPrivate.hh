@@ -432,8 +432,9 @@ namespace gz::transport
     public: WireSubscriptions wireSubscriptions;
 
     /// \brief Last time that the publisher socket was read for
-    /// subscriptions. Guarded by NodeShared::mutex.
-    public: std::chrono::steady_clock::time_point lastWireUpdate;
+    /// subscriptions (steady clock ticks). Atomic so that it can be checked
+    /// without taking NodeShared::mutex; written with the mutex held.
+    public: std::atomic<std::chrono::steady_clock::rep> lastWireUpdate{0};
 
     /// \brief ZMQ socket to receive topic updates.
     public: std::unique_ptr<zmq::socket_t> subscriber;

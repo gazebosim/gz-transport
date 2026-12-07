@@ -1752,15 +1752,23 @@ void NodeSharedPrivate::UpdateRemoteSubscribers(NodeShared &_shared)
   if (!this->publisher)
     return;
 
+  // Reading an empty socket takes a few hundred ns and needs the mutex that
+  // every publisher shares: read it at most once per millisecond, and check
+  // the time before taking the mutex.
+  constexpr auto kPeriod = std::chrono::duration_cast<
+    std::chrono::steady_clock::duration>(std::chrono::milliseconds(1)).count();
+  const auto now =
+    std::chrono::steady_clock::now().time_since_epoch().count();
+  if (now - this->lastWireUpdate.load(std::memory_order_relaxed) < kPeriod)
+    return;
+
   // The publisher socket is not thread safe.
   std::lock_guard<std::recursive_mutex> lock(_shared.mutex);
 
-  // Reading an empty socket takes a few hundred ns: bound the cost for a
-  // process that publishes at a high rate.
-  const auto now = std::chrono::steady_clock::now();
-  if (now - this->lastWireUpdate < std::chrono::milliseconds(1))
+  // Another thread may have read it while this one waited for the mutex.
+  if (now - this->lastWireUpdate.load(std::memory_order_relaxed) < kPeriod)
     return;
-  this->lastWireUpdate = now;
+  this->lastWireUpdate.store(now, std::memory_order_relaxed);
 
   try
   {
