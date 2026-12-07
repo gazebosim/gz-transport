@@ -112,8 +112,7 @@ TEST(WireSubscriptionsTest, TypedSubscriber)
 }
 
 //////////////////////////////////////////////////
-/// \brief Two processes with the same type: the type stays until the last
-/// one leaves.
+/// \brief A type shared by two processes stays until both leave.
 TEST(WireSubscriptionsTest, TwoProcesses)
 {
   WireSubscriptions subs;
@@ -199,9 +198,8 @@ TEST(WireSubscriptionsTest, Malformed)
 }
 
 //////////////////////////////////////////////////
-/// \brief A bare ZeroMQ SUB socket connected to the publisher of a node. It
-/// never sends anything through discovery, like a subscriber whose
-/// registration (NEW_CONNECTION) got lost.
+/// \brief A bare SUB socket: like a subscriber whose discovery registration
+/// got lost.
 class WireSubscriberTest : public testing::Test
 {
   // Documentation inherited.
@@ -232,8 +230,7 @@ class WireSubscriberTest : public testing::Test
     this->subscriber.connect(publishers[0].Addr());
   }
 
-  /// \brief Subscribe to the ready topic and wait until its publisher sees
-  /// it. The subscriptions sent before this one have been delivered by then.
+  /// \brief Wait until the publisher has seen the earlier subscriptions.
   protected: void WaitUntilDelivered()
   {
     this->subscriber.set(zmq::sockopt::subscribe, this->readyTopic);
@@ -269,8 +266,7 @@ class WireSubscriberTest : public testing::Test
 };
 
 //////////////////////////////////////////////////
-/// \brief The publisher sees a subscriber and sends it data without any
-/// registration through discovery, and it sees it leaving.
+/// \brief Data flows without a discovery registration.
 TEST_F(WireSubscriberTest, MatchingType)
 {
   EXPECT_FALSE(this->pub.HasConnections());
@@ -321,8 +317,7 @@ TEST_F(WireSubscriberTest, OtherType)
 }
 
 //////////////////////////////////////////////////
-/// \brief The publisher does not count a subscriber until its data
-/// connection is ready to receive the topic.
+/// \brief A marker without the plain subscription does not count.
 TEST_F(WireSubscriberTest, MarkerWithoutPlainSubscription)
 {
   this->subscriber.set(zmq::sockopt::subscribe,
@@ -332,8 +327,7 @@ TEST_F(WireSubscriberTest, MarkerWithoutPlainSubscription)
 }
 
 //////////////////////////////////////////////////
-/// \brief A subscriber that sends no markers needs a registration through
-/// discovery, which tells its message type.
+/// \brief A subscriber without markers also needs a discovery registration.
 TEST_F(WireSubscriberTest, SubscriberWithoutMarkers)
 {
   this->subscriber.set(zmq::sockopt::subscribe, this->topic);

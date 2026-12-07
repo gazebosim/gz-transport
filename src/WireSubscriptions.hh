@@ -35,24 +35,15 @@ namespace gz::transport
   // Inline bracket to help doxygen filtering.
   inline namespace GZ_TRANSPORT_VERSION_NAMESPACE {
   //
-  /// \brief Remote subscribers of this process, as reported by the ZeroMQ
-  /// XPUB publisher socket.
+  /// \brief Remote subscribers, as reported by the XPUB publisher socket.
   ///
-  /// A SUB socket sends its subscriptions to the publisher over the data
-  /// connection (TCP). ZeroMQ sends them again after a reconnection and the
-  /// XPUB socket reports the unsubscriptions of a peer that goes away. This
-  /// table therefore follows the real connections and, unlike the
-  /// registrations sent through discovery (NEW_CONNECTION), it does not
-  /// depend on an unreliable datagram.
+  /// SUB sockets send their subscriptions over TCP, so this table follows
+  /// the real connections, unlike the discovery datagrams. Two kinds:
+  ///   * Plain: the fully qualified topic. It makes the data flow.
+  ///   * Marker: <prefix><topic>\0<type>\0<process UUID>. It never matches
+  ///     data, since topics start with '@' and the prefix with '\0'.
   ///
-  /// There are two kinds of subscriptions:
-  ///   * Plain: the fully qualified topic name. It makes the data flow.
-  ///   * Marker: <prefix><topic>\0<message type>\0<process UUID>. It tells
-  ///     the publisher which message type a process subscribes to. Fully
-  ///     qualified topics start with '@' and the prefix starts with '\0',
-  ///     so a marker never matches a data message.
-  ///
-  /// This class is not thread safe.
+  /// Not thread safe.
   class WireSubscriptions
   {
     /// \brief Prefix of a marker.
@@ -75,11 +66,9 @@ namespace gz::transport
     }
 
     /// \brief Process a message read from the XPUB socket.
-    /// \param[in] _msg The message: one byte (1 = subscribe,
-    /// 0 = unsubscribe) followed by the subscription.
-    /// \return The UUID of the process, if this is its first marker. The
-    /// registrations received from that process through discovery are
-    /// redundant from now on.
+    /// \param[in] _msg 1 (subscribe) or 0 (unsubscribe), then the
+    /// subscription.
+    /// \return The process UUID on its first marker.
     public: std::optional<std::string> OnMessage(std::string_view _msg)
     {
       if (_msg.empty())
@@ -140,16 +129,13 @@ namespace gz::transport
       return std::nullopt;
     }
 
-    /// \brief Check if a process that sends markers subscribes to a topic
-    /// with a compatible message type.
+    /// \brief Check for a subscriber with markers and a compatible type.
     /// \param[in] _topic Fully qualified topic name.
     /// \param[in] _type Message type of the publisher.
-    /// \return True if there is a subscriber and its data connection is
-    /// ready to receive the topic.
+    /// \return True if there is one and its plain subscription is set.
     public: bool HasSubscriber(const std::string &_topic,
                                const std::string &_type) const
     {
-      // Data only flows once the plain subscription is installed.
       if (!this->HasPlainSubscription(_topic))
         return false;
 
@@ -161,9 +147,7 @@ namespace gz::transport
              topicIt->second.count(kGenericMessageType) > 0;
     }
 
-    /// \brief Check if a data connection is ready to receive a topic. A
-    /// subscriber that predates the markers only sends this subscription,
-    /// which says nothing about its message type.
+    /// \brief Check if a remote process can receive a topic.
     /// \param[in] _topic Fully qualified topic name.
     /// \return True if a remote process has a plain subscription.
     public: bool HasPlainSubscription(const std::string &_topic) const
@@ -171,9 +155,9 @@ namespace gz::transport
       return this->plainTopics.count(_topic) > 0;
     }
 
-    /// \brief Check if a process sends markers.
+    /// \brief Check if a process has markers set.
     /// \param[in] _pUuid UUID of the process.
-    /// \return True if at least one marker of the process is set.
+    /// \return True if it has at least one.
     public: bool HasProcess(const std::string &_pUuid) const
     {
       return this->processes.count(_pUuid) > 0;

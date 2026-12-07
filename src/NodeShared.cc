@@ -53,16 +53,10 @@ using namespace std::chrono_literals;
 
 const char kGzAuthDomain[] = "gz-auth";
 
-// TCP keepalive on the publisher socket. A subscriber whose host goes away
-// without closing the connection (power loss, cable, crash of the network)
-// stops answering the probes, and the kernel closes the connection about
-// kTcpKeepaliveIdleSec + kTcpKeepaliveCnt * kTcpKeepaliveIntvlSec seconds
-// after the last traffic. The publisher socket then reports the
-// unsubscription, so HasConnections() turns false. The probes only run while
-// the connection is idle: with unacknowledged data in flight, the kernel's
-// retransmission timeout applies instead (about 15 minutes on Linux).
-// ZMQ_TCP_MAXRT would shorten it, but on Linux it also cuts a subscriber that
-// is only paused (e.g. in a debugger) once its receive window is full.
+// TCP keepalive: an idle connection to a vanished host closes after
+// idle + cnt * intvl seconds. With data in flight, the kernel retransmission
+// timeout applies instead. ZMQ_TCP_MAXRT is not used: it would also cut a
+// subscriber that is only paused (e.g. in a debugger).
 constexpr int kTcpKeepaliveIdleSec = 10;
 constexpr int kTcpKeepaliveIntvlSec = 2;
 constexpr int kTcpKeepaliveCnt = 3;
@@ -461,9 +455,7 @@ void NodeShared::RunReceptionTask()
     if (items[3].revents & ZMQ_POLLIN)
       this->dataPtr->RecvSubscriberCmds();
 
-    // The publishing threads read the subscriptions when they need them.
-    // Read them here as well, so they do not pile up in a process that
-    // does not publish.
+    // Also read them here, for processes that do not publish.
     this->dataPtr->UpdateRemoteSubscribers(*this);
   }
 }
@@ -1372,13 +1364,8 @@ bool NodeShared::InitializeSockets()
     int lingerVal = 0;
     this->dataPtr->publisher->set(zmq::sockopt::linger, lingerVal);
 
-    // Detect peers whose host went away without closing the connection. On
-    // the publisher side, the accepted connections inherit these options and
-    // the subscription of a vanished subscriber is removed. On the
-    // subscriber side, a connection that the publisher already closed (e.g.
-    // after a network outage) is detected too, so ZeroMQ reconnects and sends
-    // the subscriptions again. Without it, the subscriber would wait forever
-    // on a connection that only it still considers open.
+    // Detect peers that vanished without closing the connection: the
+    // publisher drops their subscriptions and the subscriber reconnects.
     for (auto *sock : {this->dataPtr->publisher.get(),
                        this->dataPtr->subscriber.get()})
     {
@@ -1703,8 +1690,7 @@ void NodeSharedPrivate::RecvSubscriberCmds()
 void NodeSharedPrivate::AddSubscription(const std::string &_topic,
     const std::set<std::string> &_types, const std::string &_pUuid)
 {
-  // The plain subscription goes first: a publisher only counts this process
-  // as a subscriber when it has both, and by then the data flows.
+  // Plain subscription first: publishers count a subscriber only with both.
   if (this->subscriptions.try_emplace(_topic).second)
     this->SendSubscriberCmd(SubscriberCmd::kSubscribe, _topic);
 
@@ -1752,9 +1738,7 @@ void NodeSharedPrivate::UpdateRemoteSubscribers(NodeShared &_shared)
   if (!this->publisher)
     return;
 
-  // Reading an empty socket takes a few hundred ns and needs the mutex that
-  // every publisher shares: read it at most once per millisecond, and check
-  // the time before taking the mutex.
+  // Read at most once per millisecond; check before taking the shared mutex.
   constexpr auto kPeriod = std::chrono::duration_cast<
     std::chrono::steady_clock::duration>(std::chrono::milliseconds(1)).count();
   const auto now =
@@ -1765,7 +1749,7 @@ void NodeSharedPrivate::UpdateRemoteSubscribers(NodeShared &_shared)
   // The publisher socket is not thread safe.
   std::lock_guard<std::recursive_mutex> lock(_shared.mutex);
 
-  // Another thread may have read it while this one waited for the mutex.
+  // Another thread may have read it meanwhile.
   if (now - this->lastWireUpdate.load(std::memory_order_relaxed) < kPeriod)
     return;
   this->lastWireUpdate.store(now, std::memory_order_relaxed);
@@ -1775,9 +1759,7 @@ void NodeSharedPrivate::UpdateRemoteSubscribers(NodeShared &_shared)
     zmq::message_t msg;
     while (this->publisher->recv(msg, zmq::recv_flags::dontwait))
     {
-      // The registrations that a process sent through discovery before its
-      // first marker are redundant, and nothing would remove them if the
-      // process died.
+      // First marker of a process: its discovery registrations are redundant.
       if (auto pUuid = this->wireSubscriptions.OnMessage(
             {msg.data<char>(), msg.size()}))
       {
@@ -1804,9 +1786,8 @@ bool NodeSharedPrivate::HasRemoteSubscriber(const std::string &_topic,
   if (this->wireSubscriptions.HasSubscriber(_topic, _type))
     return true;
 
-  // A subscriber that predates the markers registers through discovery,
-  // which tells its message type. Its plain subscription tells that it is
-  // connected, authenticated if needed, and ready to receive the topic.
+  // Subscriber without markers (older version): discovery gives the type, the
+  // plain subscription tells that it is connected.
   return this->wireSubscriptions.HasPlainSubscription(_topic) &&
          _registered.HasTopic(_topic, _type);
 }
@@ -2381,8 +2362,7 @@ bool NodeShared::Unsubscribe(const std::string &_topic,
             fullyQualifiedTopic, _nUuid, _hUuid);
     }
 
-    // Update the message types that the publishers know about, or remove
-    // the filter for this topic if I am the last subscriber.
+    // Update the markers, or remove the filter if I was the last subscriber.
     if (this->GzImplementation() == "zeromq")
     {
       this->dataPtr->UpdateSubscription(fullyQualifiedTopic,
@@ -2473,8 +2453,7 @@ bool NodeShared::SubscribeHelper(const std::string &_fullyQualifiedTopic,
     // Add the topic to the list of subscribed topics (if it was not before).
     this->dataPtr->topicsSubscribed[_nUuid].insert(_fullyQualifiedTopic);
 
-    // If the topic is already in the subscriber socket, tell the publishers
-    // about the message type of the new subscriber.
+    // Add a marker for the new type if the topic is already subscribed.
     if (this->GzImplementation() == "zeromq")
     {
       this->dataPtr->UpdateSubscription(_fullyQualifiedTopic,
