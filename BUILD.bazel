@@ -175,6 +175,7 @@ flaky_test_srcs = [
         "//test:test_config_lib",
         "//test:utils",
         "@com_google_protobuf//:protobuf",
+        "@cppzmq",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
         "@gz-common//testing",
