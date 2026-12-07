@@ -198,6 +198,16 @@ namespace gz::transport
       private: bool UpdateThrottling();
 
       /// \brief Return true if this publisher has subscribers.
+      ///
+      /// A subscriber in this process counts as soon as it subscribes with
+      /// a compatible message type. With the ZeroMQ implementation, a
+      /// subscriber in another process counts once its data connection is
+      /// ready to receive the topic (authenticated, if authentication is
+      /// enabled) and it subscribes with a compatible message type; a
+      /// subscriber from a gz-transport version older than 16 also needs
+      /// its discovery registration. It stops counting when it unsubscribes,
+      /// when its process exits, or when its host stops answering on an
+      /// idle connection (about 15 seconds).
       /// \return True if subscribers have connected to this publisher.
       public: bool HasConnections() const;
 
