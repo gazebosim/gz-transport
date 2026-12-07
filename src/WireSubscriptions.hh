@@ -18,13 +18,11 @@
 #ifndef GZ_TRANSPORT_WIRESUBSCRIPTIONS_HH_
 #define GZ_TRANSPORT_WIRESUBSCRIPTIONS_HH_
 
-#include <cstddef>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <unordered_set>
 
 #include "gz/transport/TransportTypes.hh"
@@ -65,11 +63,22 @@ namespace gz::transport
       return marker;
     }
 
+    /// \brief A process that set its first marker on a topic.
+    public: struct FirstMarker
+    {
+      /// \brief Fully qualified topic name.
+      std::string topic;
+
+      /// \brief UUID of the process.
+      std::string pUuid;
+    };
+
     /// \brief Process a message read from the XPUB socket.
     /// \param[in] _msg 1 (subscribe) or 0 (unsubscribe), then the
     /// subscription.
-    /// \return The process UUID on its first marker.
-    public: std::optional<std::string> OnMessage(std::string_view _msg)
+    /// \return The topic and process on the first marker of a process on a
+    /// topic.
+    public: std::optional<FirstMarker> OnMessage(std::string_view _msg)
     {
       if (_msg.empty())
         return std::nullopt;
@@ -79,6 +88,9 @@ namespace gz::transport
 
       if (_msg.substr(0, kMarkerPrefix.size()) != kMarkerPrefix)
       {
+        // A set is enough because XPUB only reports the first subscription
+        // and the last unsubscription of a topic across all peers. It would
+        // not be with ZMQ_XPUB_VERBOSE or ZMQ_XPUB_VERBOSER.
         std::string topic(_msg);
         if (subscribe)
           this->plainTopics.insert(topic);
@@ -103,11 +115,10 @@ namespace gz::transport
 
       if (subscribe)
       {
-        if (!this->typedTopics[topic][type].insert(pUuid).second)
+        const bool first = !this->HasMarker(topic, pUuid);
+        if (!this->typedTopics[topic][type].insert(pUuid).second || !first)
           return std::nullopt;
-        if (++this->processes[pUuid] == 1)
-          return pUuid;
-        return std::nullopt;
+        return FirstMarker{topic, pUuid};
       }
 
       auto topicIt = this->typedTopics.find(topic);
@@ -121,10 +132,6 @@ namespace gz::transport
         topicIt->second.erase(typeIt);
       if (topicIt->second.empty())
         this->typedTopics.erase(topicIt);
-
-      auto procIt = this->processes.find(pUuid);
-      if (procIt != this->processes.end() && --procIt->second == 0)
-        this->processes.erase(procIt);
 
       return std::nullopt;
     }
@@ -155,12 +162,23 @@ namespace gz::transport
       return this->plainTopics.count(_topic) > 0;
     }
 
-    /// \brief Check if a process has markers set.
+    /// \brief Check if a process has a marker on a topic.
+    /// \param[in] _topic Fully qualified topic name.
     /// \param[in] _pUuid UUID of the process.
     /// \return True if it has at least one.
-    public: bool HasProcess(const std::string &_pUuid) const
+    public: bool HasMarker(const std::string &_topic,
+                           const std::string &_pUuid) const
     {
-      return this->processes.count(_pUuid) > 0;
+      auto topicIt = this->typedTopics.find(_topic);
+      if (topicIt == this->typedTopics.end())
+        return false;
+
+      for (const auto &type : topicIt->second)
+      {
+        if (type.second.count(_pUuid) > 0)
+          return true;
+      }
+      return false;
     }
 
     /// \brief Topics with a plain subscription.
@@ -169,9 +187,6 @@ namespace gz::transport
     /// \brief Markers: topic -> message type -> process UUIDs.
     private: std::map<std::string,
         std::map<std::string, std::set<std::string>>> typedTopics;
-
-    /// \brief Number of markers set by each process.
-    private: std::unordered_map<std::string, std::size_t> processes;
   };
   }
 }

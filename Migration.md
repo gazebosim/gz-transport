@@ -48,7 +48,7 @@ release will remove the deprecated code.
       is delivered. It stays false for a subscriber that fails
       authentication.
     * `HasConnections()` turns false when the subscriber process exits, or
-      about 15 seconds after its host stops answering on an idle
+      about 15 seconds (on Linux) after its host stops answering on an idle
       connection. Before, it stayed true.
 
    With a process on an older version, a lost registration still leaves the

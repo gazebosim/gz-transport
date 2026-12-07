@@ -384,8 +384,8 @@ bool Node::Publisher::HasConnections() const
   const std::string &msgType = publisher.MsgTypeName();
 
   auto *shared = this->dataPtr->shared;
-  std::lock_guard<std::recursive_mutex> lk(shared->mutex);
   shared->dataPtr->UpdateRemoteSubscribers(*shared);
+  std::lock_guard<std::recursive_mutex> lk(shared->mutex);
 
   return this->Valid() &&
     (shared->localSubscribers.HasSubscriber(topic, msgType) ||

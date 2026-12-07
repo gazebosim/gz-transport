@@ -38,6 +38,7 @@ using namespace gz;
 using namespace transport;
 
 static const std::string kTopic = "@partition@/topic";  // NOLINT(*)
+static const std::string kOtherTopic = "@partition@/other";  // NOLINT(*)
 static const std::string kType = "gz.msgs.StringMsg";  // NOLINT(*)
 static const std::string kOtherType = "gz.msgs.Int32";  // NOLINT(*)
 static const std::string kProc1 = "process-uuid-1";  // NOLINT(*)
@@ -82,10 +83,10 @@ TEST(WireSubscriptionsTest, TypedSubscriber)
   EXPECT_FALSE(subs.HasSubscriber(kTopic, kType));
 
   // The marker alone is not enough: the data does not flow yet.
-  auto proc = subs.OnMessage(
+  auto first = subs.OnMessage(
     Sub(WireSubscriptions::Marker(kTopic, kType, kProc1)));
-  ASSERT_TRUE(proc.has_value());
-  EXPECT_EQ(kProc1, *proc);
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(kProc1, first->pUuid);
   EXPECT_FALSE(subs.HasSubscriber(kTopic, kType));
 
   EXPECT_FALSE(subs.OnMessage(Sub(kTopic)).has_value());
@@ -131,34 +132,45 @@ TEST(WireSubscriptionsTest, TwoProcesses)
 }
 
 //////////////////////////////////////////////////
-/// \brief A process is known while it has a marker, and it is reported once.
-TEST(WireSubscriptionsTest, Processes)
+/// \brief The first marker of a process on each topic is reported once.
+TEST(WireSubscriptionsTest, FirstMarkerPerTopic)
 {
   WireSubscriptions subs;
-  EXPECT_FALSE(subs.HasProcess(kProc1));
+  EXPECT_FALSE(subs.HasMarker(kTopic, kProc1));
 
   const auto marker1 = WireSubscriptions::Marker(kTopic, kType, kProc1);
   const auto marker2 = WireSubscriptions::Marker(kTopic, kOtherType, kProc1);
+  const auto other = WireSubscriptions::Marker(kOtherTopic, kType, kProc1);
 
-  EXPECT_TRUE(subs.OnMessage(Sub(marker1)).has_value());
-  EXPECT_TRUE(subs.HasProcess(kProc1));
-  EXPECT_FALSE(subs.HasProcess(kProc2));
+  auto first = subs.OnMessage(Sub(marker1));
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(kTopic, first->topic);
+  EXPECT_EQ(kProc1, first->pUuid);
+  EXPECT_TRUE(subs.HasMarker(kTopic, kProc1));
+  EXPECT_FALSE(subs.HasMarker(kTopic, kProc2));
+  EXPECT_FALSE(subs.HasMarker(kOtherTopic, kProc1));
 
-  // Not the first marker of the process, nor a repeated one.
+  // Another type on the same topic, or a repeated marker: not the first.
   EXPECT_FALSE(subs.OnMessage(Sub(marker2)).has_value());
   EXPECT_FALSE(subs.OnMessage(Sub(marker2)).has_value());
+
+  // The first marker on another topic is reported.
+  first = subs.OnMessage(Sub(other));
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(kOtherTopic, first->topic);
 
   subs.OnMessage(Unsub(marker1));
-  EXPECT_TRUE(subs.HasProcess(kProc1));
+  EXPECT_TRUE(subs.HasMarker(kTopic, kProc1));
 
   // An unknown marker does not change anything.
   subs.OnMessage(Unsub(marker1));
-  EXPECT_TRUE(subs.HasProcess(kProc1));
+  EXPECT_TRUE(subs.HasMarker(kTopic, kProc1));
 
   subs.OnMessage(Unsub(marker2));
-  EXPECT_FALSE(subs.HasProcess(kProc1));
+  EXPECT_FALSE(subs.HasMarker(kTopic, kProc1));
+  EXPECT_TRUE(subs.HasMarker(kOtherTopic, kProc1));
 
-  // The process is reported again when it comes back.
+  // Reported again when it comes back.
   EXPECT_TRUE(subs.OnMessage(Sub(marker1)).has_value());
 }
 
@@ -194,7 +206,7 @@ TEST(WireSubscriptionsTest, Malformed)
 
   subs.OnMessage(Sub(kTopic));
   EXPECT_FALSE(subs.HasSubscriber(kTopic, kType));
-  EXPECT_FALSE(subs.HasProcess(""));
+  EXPECT_FALSE(subs.HasMarker(kTopic, ""));
 }
 
 //////////////////////////////////////////////////

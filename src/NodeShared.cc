@@ -1299,8 +1299,9 @@ void NodeShared::OnNewRegistration(const MessagePublisher &_pub)
 
   std::lock_guard<std::recursive_mutex> lock(this->mutex);
 
-  // A process that sends markers is tracked through the publisher socket.
-  if (this->dataPtr->wireSubscriptions.HasProcess(procUuid))
+  // A process with a marker on the topic is tracked through the publisher
+  // socket.
+  if (this->dataPtr->wireSubscriptions.HasMarker(_pub.Topic(), procUuid))
     return;
 
   // Add a remote subscriber.
@@ -1380,12 +1381,14 @@ bool NodeShared::InitializeSockets()
       "GZ_TRANSPORT_RCVHWM", kDefaultRcvHwm);
 
     this->dataPtr->subscriber->set(zmq::sockopt::rcvhwm, rcvQueueVal);
+    this->dataPtr->rcvHwm = rcvQueueVal;
 
     // Set the capacity of the buffer for sending messages.
     int sndQueueVal = this->dataPtr->NonNegativeEnvVar(
       "GZ_TRANSPORT_SNDHWM", kDefaultSndHwm);
 
     this->dataPtr->publisher->set(zmq::sockopt::sndhwm, sndQueueVal);
+    this->dataPtr->sndHwm = sndQueueVal;
 
     this->dataPtr->publisher->bind(anyTcpEp.c_str());
     this->dataPtr->myAddress =
@@ -1457,39 +1460,13 @@ bool NodeShared::AdvertisePublisher(const ServicePublisher &_publisher)
 /////////////////////////////////////////////////
 int NodeShared::RcvHwm()
 {
-  if (!this->dataPtr->subscriber)
-    return -1;
-
-  int rcvHwm;
-  try
-  {
-    rcvHwm = this->dataPtr->subscriber->get(zmq::sockopt::rcvhwm);
-  }
-  catch (zmq::error_t &_e)
-  {
-    return -1;
-  }
-
-  return rcvHwm;
+  return this->dataPtr->rcvHwm;
 }
 
 /////////////////////////////////////////////////
 int NodeShared::SndHwm()
 {
-  if (!this->dataPtr->publisher)
-    return -1;
-
-  int sndHwm;
-  try
-  {
-    sndHwm = this->dataPtr->publisher->get(zmq::sockopt::sndhwm);
-  }
-  catch (zmq::error_t &_e)
-  {
-    return -1;
-  }
-
-  return sndHwm;
+  return this->dataPtr->sndHwm;
 }
 
 //////////////////////////////////////////////////
@@ -1759,11 +1736,23 @@ void NodeSharedPrivate::UpdateRemoteSubscribers(NodeShared &_shared)
     zmq::message_t msg;
     while (this->publisher->recv(msg, zmq::recv_flags::dontwait))
     {
-      // First marker of a process: its discovery registrations are redundant.
-      if (auto pUuid = this->wireSubscriptions.OnMessage(
+      // First marker of a process on a topic: drop its discovery
+      // registrations for that topic. The publisher socket tracks it from
+      // now on, and nothing would remove them if the process died.
+      if (auto first = this->wireSubscriptions.OnMessage(
             {msg.data<char>(), msg.size()}))
       {
-        _shared.remoteSubscribers.DelPublishersByProc(*pUuid);
+        std::map<std::string, std::vector<MessagePublisher>> registered;
+        _shared.remoteSubscribers.Publishers(first->topic, registered);
+        auto procIt = registered.find(first->pUuid);
+        if (procIt != registered.end())
+        {
+          for (const auto &reg : procIt->second)
+          {
+            _shared.remoteSubscribers.DelPublisherByNode(
+              first->topic, first->pUuid, reg.NUuid());
+          }
+        }
       }
     }
   }
@@ -1787,7 +1776,9 @@ bool NodeSharedPrivate::HasRemoteSubscriber(const std::string &_topic,
     return true;
 
   // Subscriber without markers (older version): discovery gives the type, the
-  // plain subscription tells that it is connected.
+  // plain subscription tells that it is connected. The plain subscription is
+  // per topic, not per process: with a newer subscriber on the same topic, an
+  // old one counts even if it never connected or failed authentication.
   return this->wireSubscriptions.HasPlainSubscription(_topic) &&
          _registered.HasTopic(_topic, _type);
 }

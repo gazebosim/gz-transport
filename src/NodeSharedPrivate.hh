@@ -425,7 +425,8 @@ namespace gz::transport
     public: WireSubscriptions wireSubscriptions;
 
     /// \brief Last read of the publisher socket (steady clock ticks).
-    /// Written with NodeShared::mutex held.
+    /// Atomic so that it can be checked without NodeShared::mutex; written
+    /// with the mutex held.
     public: std::atomic<std::chrono::steady_clock::rep> lastWireUpdate{0};
 
     /// \brief ZMQ socket to receive topic updates.
@@ -435,6 +436,14 @@ namespace gz::transport
     /// since ZeroMQ counts repeated subscriptions. Guarded by
     /// NodeShared::mutex.
     public: std::map<std::string, std::set<std::string>> subscriptions;
+
+    /// \brief High water marks set on the subscriber and publisher sockets,
+    /// or -1. Stored so that reading them does not touch the sockets, which
+    /// other threads use.
+    public: std::atomic<int> rcvHwm{-1};
+
+    /// \brief See rcvHwm.
+    public: std::atomic<int> sndHwm{-1};
 
     /// \brief ZMQ socket for sending service call requests.
     public: std::unique_ptr<zmq::socket_t> requester;

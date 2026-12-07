@@ -202,8 +202,8 @@ namespace gz::transport
       /// With ZeroMQ, a remote subscriber counts once it can receive data
       /// (authenticated, if enabled) with a compatible type, and stops
       /// counting when it unsubscribes, exits, or its host stops answering
-      /// (about 15 s). Subscribers older than 16 also need their discovery
-      /// registration.
+      /// (about 15 s on Linux). Subscribers older than 16 also need their
+      /// discovery registration.
       /// \return True if subscribers have connected to this publisher.
       public: bool HasConnections() const;
 
