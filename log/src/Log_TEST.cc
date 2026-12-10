@@ -149,6 +149,43 @@ TEST(Log, InsertMessageGetMessages)
 }
 
 //////////////////////////////////////////////////
+/// \brief Messages that serialize to zero bytes, such as a gz.msgs.Int32 with
+/// data 0, must be stored and read back.
+TEST(Log, InsertEmptyMessageGetMessages)
+{
+  log::Log logFile;
+  ASSERT_TRUE(logFile.Open(":memory:", std::ios_base::out));
+
+  // An empty buffer can come with or without a valid pointer.
+  const std::string empty;
+  EXPECT_TRUE(logFile.InsertMessage(
+      1s,
+      "/some/topic/name",
+      "some.message.type",
+      nullptr,
+      0u));
+
+  EXPECT_TRUE(logFile.InsertMessage(
+      2s,
+      "/some/topic/name",
+      "some.message.type",
+      reinterpret_cast<const void *>(empty.c_str()),
+      empty.size()));
+
+  auto batch = logFile.QueryMessages();
+  auto iter = batch.begin();
+  ASSERT_NE(batch.end(), iter);
+  EXPECT_EQ(1s, iter->TimeReceived());
+  EXPECT_TRUE(iter->Data().empty());
+  ++iter;
+  ASSERT_NE(batch.end(), iter);
+  EXPECT_EQ(2s, iter->TimeReceived());
+  EXPECT_TRUE(iter->Data().empty());
+  ++iter;
+  EXPECT_EQ(log::MsgIter(), iter);
+}
+
+//////////////////////////////////////////////////
 TEST(Log, QueryMessagesByTopicNone)
 {
   log::Log logFile;

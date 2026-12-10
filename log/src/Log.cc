@@ -324,14 +324,6 @@ bool Log::Implementation::InsertMessage(
     const void *_data,
     const std::size_t _len)
 {
-  // \todo Record and playback empty messages. A topic could publish an
-  // Int32 or Int64 message with data=0. In this situation the protobuf
-  // message has size zero. While this is not a problem for protobuf messages,
-  // it is considered an error for SQLite3. We short circuit here in order to
-  // prevent the final LERR in this function from spamming the console.
-  if (_len == 0)
-    return false;
-
   int returnCode;
   const std::string sql =
     "INSERT INTO messages (time_recv, message, topic_id)"
@@ -352,7 +344,13 @@ bool Log::Implementation::InsertMessage(
     LERR("Failed to bind time received: " << returnCode << "\n");
     return false;
   }
-  returnCode = sqlite3_bind_blob(statement.Handle(), 2, _data, _len, nullptr);
+  // A message can serialize to zero bytes, for example a gz.msgs.Int32 with
+  // data 0. sqlite3_bind_blob() binds NULL when the data pointer is null, and
+  // the message column doesn't accept NULL, so bind an empty blob instead.
+  if (_len == 0)
+    returnCode = sqlite3_bind_zeroblob(statement.Handle(), 2, 0);
+  else
+    returnCode = sqlite3_bind_blob(statement.Handle(), 2, _data, _len, nullptr);
   if (returnCode != SQLITE_OK)
   {
     LERR("Failed to bind message data: " << returnCode << "\n");
