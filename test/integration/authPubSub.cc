@@ -20,6 +20,7 @@
 #include <gz/msgs/int32.pb.h>
 
 #include "gtest/gtest.h"
+#include "gz/transport/Helpers.hh"
 #include "gz/transport/Node.hh"
 #include "gz/transport/TransportTypes.hh"
 
@@ -55,18 +56,17 @@ TEST(authPubSub, InvalidAuth)
   msgs::Int32 msg;
   msg.set_data(1);
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-  // \todo: Fix this when Node::Publisher::HasConnections takes into account
-  // authentication.
-  // We should still have no subscribers.
-  // EXPECT_FALSE(pub.HasConnections());
-
-  // Publish messages for a few seconds
+  // Publish messages for a few seconds. With ZeroMQ, the subscriber fails
+  // authentication, so it never counts.
+  const bool zeromq = transport::getTransportImplementation() == "zeromq";
   for (auto i = 0; i < 5; ++i)
   {
-    EXPECT_TRUE(pub.Publish(msg));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    if (zeromq)
+    {
+      EXPECT_FALSE(pub.HasConnections());
+    }
+    EXPECT_TRUE(pub.Publish(msg));
   }
 
   pi.Terminate();
