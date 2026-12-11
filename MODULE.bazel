@@ -3,6 +3,9 @@ module(
     compatibility_level = 14,
 )
 
+# Must be declared before rules_cc so apple_support's Xcode/CLT C++ toolchain
+# registers first on macOS (allowing rules_rs to skip its hermetic macOS SDK).
+bazel_dep(name = "apple_support", version = "1.24.5")
 bazel_dep(name = "buildifier_prebuilt", version = "8.2.0.2")
 bazel_dep(name = "cppzmq", version = "4.10.0.bcr.3")
 bazel_dep(name = "googletest", version = "1.17.0.bcr.2")
@@ -20,17 +23,6 @@ bazel_dep(name = "rules_cc", version = "0.1.2")
 # doesn't explicitly depend on it
 bazel_dep(name = "zenoh-c", version = "1.8.0.bcr.3")
 bazel_dep(name = "zenoh-cpp", version = "1.8.0")
-
-# Needed as a dev_dependency so .bazelrc can reference
-# --@rules_rust//rust/settings:use_hermetic_macos_sdkroot=false.
-bazel_dep(name = "rules_rs", version = "0.2.6", dev_dependency = True)
-
-rules_rust = use_extension(
-    "@rules_rs//rs:rules_rust.bzl",
-    "rules_rust",
-    dev_dependency = True,
-)
-use_repo(rules_rust, "rules_rust")
 
 # Gazebo Dependencies
 bazel_dep(name = "rules_gazebo", version = "0.0.6")
