@@ -20,9 +20,16 @@ bazel_dep(name = "rules_cc", version = "0.1.2")
 # doesn't explicitly depend on it
 bazel_dep(name = "zenoh-c", version = "1.8.0.bcr.3")
 bazel_dep(name = "zenoh-cpp", version = "1.8.0")
-bazel_dep(name = "rules_rs", version = "0.2.6")
 
-rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
+# Needed as a dev_dependency so .bazelrc can reference
+# --@rules_rust//rust/settings:use_hermetic_macos_sdkroot=false.
+bazel_dep(name = "rules_rs", version = "0.2.6", dev_dependency = True)
+
+rules_rust = use_extension(
+    "@rules_rs//rs:rules_rust.bzl",
+    "rules_rust",
+    dev_dependency = True,
+)
 use_repo(rules_rust, "rules_rust")
 
 # Gazebo Dependencies
