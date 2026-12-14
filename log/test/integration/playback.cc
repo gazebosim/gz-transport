@@ -1003,7 +1003,7 @@ TEST(playback, IGN_UTILS_TEST_DISABLED_ON_MAC(SeekPastEnd))
 //////////////////////////////////////////////////
 /// \brief Record and play back a message that serializes to zero bytes, such
 /// as a gz.msgs.Int32 with data 0.
-TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(ReplayEmptyMessage))
+TEST(playback, IGN_UTILS_TEST_DISABLED_ON_MAC(ReplayEmptyMessage))
 {
   const std::string topic = "/empty_message";
   const std::string doneTopic = "/empty_message_done";
