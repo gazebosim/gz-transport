@@ -312,8 +312,7 @@ TEST(recorder, DataWriterQueue)
   for (int i = 0; i < numChirps; ++i)
   {
     MsgType msg;
-    // Sending a 0 causes an error because it serializes to a zero length
-    // message.
+    // The chirps count from 1, as VerifyMessage expects.
     msg.set_data(i+1);
     pub.Publish(msg);
   }
@@ -346,8 +345,7 @@ TEST(recorder, DataWriterQueue)
   for (int i = 0; i < numChirps; ++i)
   {
     MsgType msg;
-    // Sending a 0 causes an error because it serializes to a zero length
-    // message.
+    // The chirps count from 1, as VerifyMessage expects.
     msg.set_data(i+1);
     pub.Publish(msg);
   }
@@ -408,8 +406,7 @@ TEST(recorder, DataWriterQueueClockUpdates)
   {
     clock.SetTime(i * std::chrono::nanoseconds(1000));
     MsgType msg;
-    // Sending a 0 causes an error because it serializes to a zero length
-    // message.
+    // The chirps count from 1, as VerifyMessage expects.
     msg.set_data(i+1);
     pub.Publish(msg);
   }
