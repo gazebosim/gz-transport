@@ -10,8 +10,6 @@ tasks:
     name: Verify build targets
     platform: ${{ platform }}
     bazel: ${{ bazel }}
-    setup:
-    - echo 'bazel_dep(name = "apple_support", version = "1.24.5")' >> MODULE.bazel
     build_flags:
     - '--cxxopt=-std=c++17'
     - '--host_cxxopt=-std=c++17'
