@@ -110,6 +110,7 @@ flaky_test_srcs = [
     "twoProcsPubSub.cc",
     "twoProcsSrvCall.cc",
     "twoProcsSrvCallWithoutInput.cc",
+    "twoProcsSrvCallWithoutInputStress.cc",
     "twoProcsSrvCallWithoutOutput.cc",
 ]
 
