@@ -80,10 +80,11 @@ std::atomic<int> g_shutdownWriteFd{-1};
 static_assert(std::atomic<int>::is_always_lock_free,
     "The signal handler requires a lock-free atomic");
 
-/// \brief Set by the first SIGINT or SIGTERM. Only that signal writes to the
-/// self-pipe, so the pipe never holds more than one byte and the write() in
-/// the handler cannot block, no matter how many signals arrive or how small
-/// the pipe is.
+/// \brief Set by the first SIGINT or SIGTERM. The handler writes to the
+/// self-pipe only that first time, and each waiter puts back the byte it
+/// reads. There is a single byte in play, so the pipe never holds more than
+/// one and no write() can block, no matter how many signals arrive or how
+/// small the pipe is.
 std::atomic<bool> g_shutdownRequested{false};
 static_assert(std::atomic<bool>::is_always_lock_free,
     "The signal handler requires a lock-free atomic");
@@ -114,9 +115,10 @@ static void signal_handler(const int _signal)
       return;
     const int savedErrno = errno;
     const char c = 'x';
-    // On Windows the handler runs on a runtime-spawned thread, so this
-    // is just a thread-safe kernel call. The pipe is empty, so the write
-    // does not block, and a single byte is sufficient to wake the reader.
+    // On Windows a Ctrl+C handler runs on a runtime-spawned thread, so
+    // this is just a thread-safe kernel call. The pipe is empty, so the
+    // write does not block, and a single byte is sufficient to wake the
+    // readers.
     auto n = gzWrite(fd, &c, 1);
     (void)n;
     errno = savedErrno;
@@ -151,8 +153,9 @@ void waitForShutdown()
   std::signal(SIGINT,  signal_handler);
   std::signal(SIGTERM, signal_handler);
 
-  // Block until the signal handler writes one byte. Retry on EINTR
-  // because the signal itself may interrupt the read().
+  // Block until there is a byte to read: the signal handler writes it and
+  // each waiter puts it back. Retry on EINTR because the signal itself may
+  // interrupt the read().
   char c;
   while (true)
   {
