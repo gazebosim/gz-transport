@@ -28,6 +28,7 @@
   #include <io.h>
   #include <fcntl.h>
 #else
+  #include <fcntl.h>
   #include <unistd.h>
 #endif
 
@@ -41,17 +42,25 @@ inline namespace GZ_TRANSPORT_VERSION_NAMESPACE
 namespace
 {
 // Platform shims for pipe / read / write. On Windows the C runtime
-// provides POSIX-compatible _pipe / _read / _write in <io.h>.
+// provides POSIX-compatible _pipe / _read / _write in <io.h>. On both
+// platforms the pipe is not inherited by child programs.
 #ifdef _WIN32
   inline int gzPipe(int _fds[2])
-  { return _pipe(_fds, 256, _O_BINARY); }
+  { return _pipe(_fds, 256, _O_BINARY | _O_NOINHERIT); }
   inline int gzRead(int _fd, void *_buf, unsigned int _n)
   { return _read(_fd, _buf, _n); }
   inline int gzWrite(int _fd, const void *_buf, unsigned int _n)
   { return _write(_fd, _buf, _n); }
 #else
   inline int gzPipe(int _fds[2])
-  { return ::pipe(_fds); }
+  {
+    if (::pipe(_fds) != 0)
+      return -1;
+    // Keep the pipe out of the programs that this process executes.
+    ::fcntl(_fds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(_fds[1], F_SETFD, FD_CLOEXEC);
+    return 0;
+  }
   inline ssize_t gzRead(int _fd, void *_buf, size_t _n)
   { return ::read(_fd, _buf, _n); }
   inline ssize_t gzWrite(int _fd, const void *_buf, size_t _n)
