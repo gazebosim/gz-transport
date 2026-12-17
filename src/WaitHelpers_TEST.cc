@@ -168,8 +168,6 @@ void VerifyWaitForShutdownWakesAllWaiters()
 
   std::thread firstThread(waiter);
   std::thread secondThread(waiter);
-  (void)firstThread;
-  (void)secondThread;
 
   for (int i = 0; i < 50 && readyCount.load() < 2; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
