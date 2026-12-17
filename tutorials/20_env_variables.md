@@ -99,6 +99,9 @@ Below are descriptions of the available environment variables:
     the local subscription callbacks are slower than the publication rate.
     A value of 0 means "infinite" capacity, which will make your process run
     out of memory if the local subscribers cannot keep up.
+    The limit counts messages, not bytes, so consider a lower value if you
+    publish large messages. For example, 1000 queued RGB images of 640x480
+    pixels use about 900 MB per topic.
     * *Default value*: 1000.
     * *Available in backend:*: zeromq, zenoh
 * **GZ_TRANSPORT_LOG_SQL_PATH**
