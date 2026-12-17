@@ -20,7 +20,6 @@
 #include <cerrno>
 #include <csignal>
 #include <iostream>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -67,15 +66,11 @@ namespace
   { return ::write(_fd, _buf, _n); }
 #endif
 
-/// \brief Read end of the self-pipe used to wake waitForShutdown() from the
-/// signal handler. waitForShutdown() blocks on read(). It is written once,
-/// inside the call_once that creates the pipe, and only read after it.
-int g_shutdownReadFd = -1;
-
-/// \brief Write end of the self-pipe. The signal handler writes one byte
-/// (async-signal-safe on POSIX, a normal thread-safe kernel call on Windows).
-/// It is atomic because the handler can run at any time on any thread, and
-/// a lock-free atomic is safe to read from a signal handler.
+/// \brief Write end of the self-pipe used to wake waitForShutdown() from the
+/// signal handler, which writes one byte (async-signal-safe on POSIX, a
+/// normal thread-safe kernel call on Windows). It is atomic because the
+/// handler can run at any time on any thread, and a lock-free atomic is safe
+/// to read from a signal handler.
 std::atomic<int> g_shutdownWriteFd{-1};
 static_assert(std::atomic<int>::is_always_lock_free,
     "The signal handler requires a lock-free atomic");
@@ -88,10 +83,6 @@ static_assert(std::atomic<int>::is_always_lock_free,
 std::atomic<bool> g_shutdownRequested{false};
 static_assert(std::atomic<bool>::is_always_lock_free,
     "The signal handler requires a lock-free atomic");
-
-/// \brief Makes concurrent first calls to waitForShutdown() create the
-/// self-pipe only once.
-std::once_flag g_shutdownPipeOnce;
 }  // namespace
 
 //////////////////////////////////////////////////
@@ -105,9 +96,6 @@ static void signal_handler(const int _signal)
 {
   if (_signal == SIGINT || _signal == SIGTERM)
   {
-    const int fd = g_shutdownWriteFd.load();
-    if (fd < 0)
-      return;
     // Shutdown was already requested: the byte is in the pipe, or a waiter
     // is about to put it back. Writing another one could fill the pipe and
     // block here forever.
@@ -119,7 +107,7 @@ static void signal_handler(const int _signal)
     // this is just a thread-safe kernel call. The pipe is empty, so the
     // write does not block, and a single byte is sufficient to wake the
     // readers.
-    auto n = gzWrite(fd, &c, 1);
+    auto n = gzWrite(g_shutdownWriteFd.load(), &c, 1);
     (void)n;
     errno = savedErrno;
   }
@@ -131,15 +119,15 @@ void waitForShutdown()
   // Lazily create the self-pipe on first call, exactly once even if
   // several threads make that first call at the same time. We never close
   // the fds: the OS reclaims them at exit.
-  std::call_once(g_shutdownPipeOnce, []
+  static const int readFd = []
   {
     int fds[2];
     if (gzPipe(fds) != 0)
-      return;
-    g_shutdownReadFd = fds[0];
+      return -1;
     g_shutdownWriteFd.store(fds[1]);
-  });
-  if (g_shutdownReadFd < 0)
+    return fds[0];
+  }();
+  if (readFd < 0)
   {
     // The pipe is created only once, so this call and every later one
     // cannot wait. Say so instead of looking like a shutdown request.
@@ -159,7 +147,7 @@ void waitForShutdown()
   char c;
   while (true)
   {
-    auto n = gzRead(g_shutdownReadFd, &c, 1);
+    auto n = gzRead(readFd, &c, 1);
     if (n == 1)
     {
       // Put the byte back so every other waiter, and any later call, also
