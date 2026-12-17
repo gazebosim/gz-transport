@@ -36,6 +36,9 @@ namespace gz::transport
   /// \brief Block the current thread until a SIGINT or SIGTERM is received.
   /// Note that this function registers a signal handler. Do not use this
   /// function if you want to manage yourself SIGINT/SIGTERM.
+  /// Shutdown stays requested once a signal is received: a single signal
+  /// releases every thread blocked in this function, and any later call
+  /// returns immediately.
   void GZ_TRANSPORT_VISIBLE waitForShutdown();
 
   /// \brief Block until a predicate becomes true or a timeout expires.
