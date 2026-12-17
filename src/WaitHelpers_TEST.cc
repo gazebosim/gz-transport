@@ -86,7 +86,9 @@ void SignalsDoNotBlockAndPreserveErrno()
 }
 
 //////////////////////////////////////////////////
-void VerifyWaitForShutdownWakesAllWaiters()
+/// \brief Child process body: block two threads in waitForShutdown() and
+/// raise one signal. Both must return.
+void WakesAllWaiters()
 {
   alarm(kWatchdogSec);
   std::thread firstThread([] { transport::waitForShutdown(); });
@@ -251,13 +253,12 @@ TEST(WaitHelpersTest, waitForShutdownReEntryStress)
 #pragma clang diagnostic ignored "-Wswitch-default"
 #endif
 //////////////////////////////////////////////////
-/// \brief One shutdown signal should release every blocked waiter. The current
-/// implementation only wakes one waiter, so this test fails in a plain build
-/// until the process-wide wake semantics are restored.
-TEST(WaitHelpersTest, waitForShutdownSingleSignalOnlyWakesOneWaiter)
+/// \brief One shutdown signal releases every thread blocked in
+/// waitForShutdown().
+TEST(WaitHelpersTest, waitForShutdownWakesAllWaiters)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  ASSERT_EXIT(VerifyWaitForShutdownWakesAllWaiters(),
+  ASSERT_EXIT(WakesAllWaiters(),
       ::testing::ExitedWithCode(0), "");
 }
 
