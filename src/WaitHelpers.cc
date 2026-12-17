@@ -70,6 +70,14 @@ std::atomic<int> g_shutdownWriteFd{-1};
 static_assert(std::atomic<int>::is_always_lock_free,
     "The signal handler requires a lock-free atomic");
 
+/// \brief Set by the first SIGINT or SIGTERM. Only that signal writes to the
+/// self-pipe, so the pipe never holds more than one byte and the write() in
+/// the handler cannot block, no matter how many signals arrive or how small
+/// the pipe is.
+std::atomic<bool> g_shutdownRequested{false};
+static_assert(std::atomic<bool>::is_always_lock_free,
+    "The signal handler requires a lock-free atomic");
+
 /// \brief Makes concurrent first calls to waitForShutdown() create the
 /// self-pipe only once.
 std::once_flag g_shutdownPipeOnce;
@@ -89,11 +97,16 @@ static void signal_handler(const int _signal)
     const int fd = g_shutdownWriteFd.load();
     if (fd < 0)
       return;
+    // Shutdown was already requested: the byte is in the pipe, or a waiter
+    // is about to put it back. Writing another one could fill the pipe and
+    // block here forever.
+    if (g_shutdownRequested.exchange(true))
+      return;
     const int savedErrno = errno;
     const char c = 'x';
     // On Windows the handler runs on a runtime-spawned thread, so this
-    // is just a thread-safe kernel call. Ignore short writes / EAGAIN —
-    // a single byte is sufficient to wake the reader.
+    // is just a thread-safe kernel call. The pipe is empty, so the write
+    // does not block, and a single byte is sufficient to wake the reader.
     auto n = gzWrite(fd, &c, 1);
     (void)n;
     errno = savedErrno;
