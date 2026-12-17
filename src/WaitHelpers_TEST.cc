@@ -285,34 +285,6 @@ TEST(WaitHelpersTest, waitForShutdownSIGINT)
   aThread.join();
 }
 
-//////////////////////////////////////////////////
-/// \brief Create a separate thread, block it by calling waitForShutdown() and
-/// emit a SIGTERM signal. Check that the transport library captures the signal
-/// and is able to terminate.
-TEST(WaitHelpersTest, waitForShutdownSIGTERM)
-{
-  std::thread aThread([]{transport::waitForShutdown();});
-  ASSERT_TRUE(WaitForShutdownHandler(SIGTERM));
-  raise(SIGTERM);
-  aThread.join();
-}
-
-//////////////////////////////////////////////////
-/// \brief Stress-test re-entry into waitForShutdown(). The implementation
-/// keeps a process-wide self-pipe alive across calls; this test loops the
-/// wait-and-signal cycle to flush out edge cases in the persistent state
-/// (e.g. left-over bytes in the pipe, handler installation order).
-TEST(WaitHelpersTest, waitForShutdownReEntryStress)
-{
-  for (int i = 0; i < 10; ++i)
-  {
-    std::thread aThread([]{transport::waitForShutdown();});
-    ASSERT_TRUE(WaitForShutdownHandler(SIGINT));
-    raise(SIGINT);
-    aThread.join();
-  }
-}
-
 #ifndef _WIN32
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -321,8 +293,8 @@ TEST(WaitHelpersTest, waitForShutdownReEntryStress)
 //////////////////////////////////////////////////
 /// \brief One shutdown signal, SIGINT or SIGTERM, releases every thread
 /// blocked in waitForShutdown() and makes any later call return immediately.
-/// Each signal runs in its own process: shutdown stays requested, so in this
-/// process only the first test that raises a signal finds a blocked waiter.
+/// Each signal runs in its own process because shutdown stays requested: in
+/// one process only the first signal can find a blocked waiter.
 TEST(WaitHelpersTest, waitForShutdownWakesAllWaiters)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
