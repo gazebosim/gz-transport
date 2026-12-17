@@ -67,23 +67,10 @@ bool WaitForShutdownHandler(const int _signal)
 constexpr unsigned int kWatchdogSec = 30;
 
 //////////////////////////////////////////////////
-void VerifyWaitForShutdownBurstSignalsStayNonBlocking()
-{
-  alarm(kWatchdogSec);
-  std::thread waiter([] { transport::waitForShutdown(); });
-  if (!WaitForShutdownHandler(SIGINT))
-    _exit(1);
-  raise(SIGINT);
-  waiter.join();
-
-  // Nobody reads the pipe now: raise more signals than bytes fit in it.
-  for (int i = 0; i < 200000; ++i)
-    raise(SIGINT);
-  _exit(0);
-}
-
-//////////////////////////////////////////////////
-void VerifyWaitForShutdownPreservesErrno()
+/// \brief Child process body: after a shutdown, raise more signals than
+/// bytes fit in a pipe while nobody reads it. The handler must not block
+/// and must not change errno.
+void SignalsDoNotBlockAndPreserveErrno()
 {
   alarm(kWatchdogSec);
   std::thread waiter([] { transport::waitForShutdown(); });
@@ -275,25 +262,12 @@ TEST(WaitHelpersTest, waitForShutdownSingleSignalOnlyWakesOneWaiter)
 }
 
 //////////////////////////////////////////////////
-/// \brief Repeated shutdown signals should not block once there is no waiter
-/// draining the persistent self-pipe. The current blocking pipe makes the
-/// signal path stall, so this test fails in a plain build until the pipe is
-/// made nonblocking.
-TEST(WaitHelpersTest, waitForShutdownBurstSignalsCanBlockSignalHandler)
+/// \brief Signals that arrive when nobody is waiting neither block the
+/// signal handler nor change the errno of the interrupted thread.
+TEST(WaitHelpersTest, waitForShutdownSignalsDoNotBlockAndPreserveErrno)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  ASSERT_EXIT(VerifyWaitForShutdownBurstSignalsStayNonBlocking(),
-      ::testing::ExitedWithCode(0), "");
-}
-
-//////////////////////////////////////////////////
-/// \brief A shutdown signal should preserve the interrupted thread's errno.
-/// The current handler leaks the write() failure errno back to the caller, so
-/// this test fails in a plain build until errno is saved and restored.
-TEST(WaitHelpersTest, waitForShutdownSignalHandlerCanClobberErrno)
-{
-  GTEST_FLAG_SET(death_test_style, "threadsafe");
-  ASSERT_EXIT(VerifyWaitForShutdownPreservesErrno(),
+  ASSERT_EXIT(SignalsDoNotBlockAndPreserveErrno(),
       ::testing::ExitedWithCode(0), "");
 }
 #if defined(__clang__)
