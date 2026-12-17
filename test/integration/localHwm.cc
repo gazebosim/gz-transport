@@ -258,7 +258,7 @@ TEST(localHwmTest, RawSubscriber)
       std::lock_guard<std::mutex> lk(mutex);
       received.push_back(rawMsg.data());
     },
-    msgs::Int32().GetTypeName()));
+    std::string(msgs::Int32().GetTypeName())));
 
   // Block the delivery thread with a message on another topic.
   BlockingSubscriber gate(node, "/raw_gate");
