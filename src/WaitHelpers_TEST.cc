@@ -86,16 +86,30 @@ void SignalsDoNotBlockAndPreserveErrno()
 }
 
 //////////////////////////////////////////////////
-/// \brief Child process body: block two threads in waitForShutdown() and
-/// raise one signal. Both must return, and so must a later call.
+/// \brief Child process body: two threads call waitForShutdown(). None may
+/// return before the signal. After one signal both must return, and so must a
+/// later call. The exit code tells which check failed.
 /// \param[in] _signal The signal to raise: SIGINT or SIGTERM.
 void WakesAllWaiters(const int _signal)
 {
   alarm(kWatchdogSec);
-  std::thread firstThread([] { transport::waitForShutdown(); });
-  std::thread secondThread([] { transport::waitForShutdown(); });
+  std::atomic<int> returned{0};
+  auto waiter = [&returned]
+  {
+    transport::waitForShutdown();
+    ++returned;
+  };
+  std::thread firstThread(waiter);
+  std::thread secondThread(waiter);
   if (!WaitForShutdownHandler(_signal))
     _exit(1);
+
+  // Nobody asked for a shutdown yet. A waiter that does not block would
+  // have returned by the end of this pause.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (returned != 0)
+    _exit(2);
+
   raise(_signal);
   firstThread.join();
   secondThread.join();
