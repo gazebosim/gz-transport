@@ -38,6 +38,24 @@ release will remove the deprecated code.
       command reports it (while resolving the other type) instead of
       sending a request that nobody can answer.
 
+1. On the ZeroMQ implementation, a publisher learns about the subscribers in
+   other processes from the data connection (TCP) instead of only from a
+   discovery datagram. Between processes that both run 16.X:
+    * A subscription no longer stays silent forever when its discovery
+      registration is lost.
+    * `Node::Publisher::HasConnections()` turns true only once the subscriber
+      can receive data, so the first message published after it turns true
+      is delivered. It stays false for a subscriber that fails
+      authentication.
+    * `HasConnections()` turns false when the subscriber process exits, or
+      about 15 seconds (on Linux) after its host stops answering on an idle
+      connection. Before, it stayed true.
+
+   With a process on an older version, a lost registration still leaves the
+   subscription silent, as before.
+   * [GitHub issue 985](https://github.com/gazebosim/gz-transport/issues/985)
+   * [GitHub issue 73](https://github.com/gazebosim/gz-transport/issues/73)
+
 ### Moved
 
 1. Wait helper functions consolidated into `WaitHelpers.hh` / `WaitHelpers.cc`:
