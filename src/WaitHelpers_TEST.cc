@@ -22,9 +22,11 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <set>
 #include <thread>
 
 #ifndef _WIN32
+  #include <fcntl.h>
   #include <unistd.h>
 #endif
 
@@ -68,9 +70,8 @@ constexpr unsigned int kWatchdogSec = 30;
 
 //////////////////////////////////////////////////
 /// \brief Child process body: after a shutdown, raise more signals than
-/// bytes fit in a pipe while nobody reads it. The handler must not block
-/// and must not change errno.
-void SignalsDoNotBlockAndPreserveErrno()
+/// bytes fit in a pipe while nobody reads it. The handler must not block.
+void SignalsDoNotBlock()
 {
   alarm(kWatchdogSec);
   std::thread waiter([] { transport::waitForShutdown(); });
@@ -79,10 +80,57 @@ void SignalsDoNotBlockAndPreserveErrno()
   raise(SIGINT);
   waiter.join();
 
-  errno = EBUSY;
   for (int i = 0; i < 200000; ++i)
     raise(SIGINT);
-  _exit(errno == EBUSY ? 0 : 1);
+  _exit(0);
+}
+
+//////////////////////////////////////////////////
+/// \brief The file descriptors that are open in this process.
+/// \return The open descriptors below 1024.
+std::set<int> OpenFds()
+{
+  std::set<int> fds;
+  for (int fd = 0; fd < 1024; ++fd)
+  {
+    if (fcntl(fd, F_GETFD) != -1)
+      fds.insert(fd);
+  }
+  return fds;
+}
+
+//////////////////////////////////////////////////
+/// \brief Child process body: make the write() of the signal handler fail
+/// and check that the interrupted code keeps its errno. The write fails
+/// because this function closes the descriptor that the handler writes to,
+/// like a program that closes every descriptor it does not know about.
+/// The exit code tells which check failed.
+void SignalHandlerPreservesErrno()
+{
+  alarm(kWatchdogSec);
+  const std::set<int> before = OpenFds();
+  std::thread waiter([] { transport::waitForShutdown(); });
+  if (!WaitForShutdownHandler(SIGINT))
+    _exit(1);
+
+  // The only write-only descriptor that waitForShutdown() opened is the one
+  // that the handler uses.
+  int closed = 0;
+  for (const int fd : OpenFds())
+  {
+    if (before.count(fd) == 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+    {
+      close(fd);
+      ++closed;
+    }
+  }
+  if (closed != 1)
+    _exit(2);
+
+  errno = EBUSY;
+  raise(SIGINT);
+  // The waiter is still blocked: leave without joining it.
+  _exit(errno == EBUSY ? 0 : 3);
 }
 
 //////////////////////////////////////////////////
@@ -285,12 +333,22 @@ TEST(WaitHelpersTest, waitForShutdownWakesAllWaiters)
 }
 
 //////////////////////////////////////////////////
-/// \brief Signals that arrive when nobody is waiting neither block the
-/// signal handler nor change the errno of the interrupted thread.
-TEST(WaitHelpersTest, waitForShutdownSignalsDoNotBlockAndPreserveErrno)
+/// \brief Signals that arrive when nobody is waiting do not block the
+/// signal handler.
+TEST(WaitHelpersTest, waitForShutdownSignalsDoNotBlock)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  ASSERT_EXIT(SignalsDoNotBlockAndPreserveErrno(),
+  ASSERT_EXIT(SignalsDoNotBlock(),
+      ::testing::ExitedWithCode(0), "");
+}
+
+//////////////////////////////////////////////////
+/// \brief The signal handler does not change the errno of the interrupted
+/// thread, even when its own write() fails.
+TEST(WaitHelpersTest, waitForShutdownSignalHandlerPreservesErrno)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(SignalHandlerPreservesErrno(),
       ::testing::ExitedWithCode(0), "");
 }
 #if defined(__clang__)
