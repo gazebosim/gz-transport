@@ -79,7 +79,8 @@ std::once_flag g_shutdownPipeOnce;
 /// \brief Function executed when a SIGINT or SIGTERM signal is captured.
 /// Only async-signal-safe operations are used here: per signal-safety(7),
 /// write() is on the POSIX async-signal-safe list, while mutex and condition
-/// variable operations are not.
+/// variable operations are not. errno is saved and restored so the code that
+/// the signal interrupted does not see an error left behind by write().
 /// \param[in] _signal Signal received.
 static void signal_handler(const int _signal)
 {
@@ -88,12 +89,14 @@ static void signal_handler(const int _signal)
     const int fd = g_shutdownWriteFd.load();
     if (fd < 0)
       return;
+    const int savedErrno = errno;
     const char c = 'x';
     // On Windows the handler runs on a runtime-spawned thread, so this
     // is just a thread-safe kernel call. Ignore short writes / EAGAIN —
     // a single byte is sufficient to wake the reader.
     auto n = gzWrite(fd, &c, 1);
     (void)n;
+    errno = savedErrno;
   }
 }
 
