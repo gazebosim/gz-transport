@@ -36,9 +36,32 @@
 
 using namespace gz;
 
-#ifndef _WIN32
 namespace
 {
+//////////////////////////////////////////////////
+/// \brief Wait until waitForShutdown() can catch a signal. Raising it earlier
+/// would run the default action and kill the test.
+/// \param[in] _signal The signal to wait for: SIGINT or SIGTERM.
+/// \return True when the handler is installed.
+bool WaitForShutdownHandler(const int _signal)
+{
+#ifdef _WIN32
+  // The handler cannot be queried without replacing it: give the waiter
+  // time to install it.
+  (void)_signal;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  return true;
+#else
+  return transport::waitUntil([_signal]
+  {
+    struct sigaction action = {};
+    sigaction(_signal, nullptr, &action);
+    return action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN;
+  }, std::chrono::seconds(5));
+#endif
+}
+
+#ifndef _WIN32
 //////////////////////////////////////////////////
 void NoopSignalHandler(int)
 {
@@ -48,7 +71,8 @@ void NoopSignalHandler(int)
 void VerifyWaitForShutdownBurstSignalsStayNonBlocking()
 {
   std::thread waiter([] { transport::waitForShutdown(); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (!WaitForShutdownHandler(SIGINT))
+    _exit(1);
   raise(SIGINT);
   waiter.join();
 
@@ -96,7 +120,8 @@ void VerifyWaitForShutdownPreservesErrno()
   sigaction(SIGUSR1, &action, nullptr);
 
   std::thread waiter([] { transport::waitForShutdown(); });
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (!WaitForShutdownHandler(SIGINT))
+    _exit(1);
   raise(SIGINT);
   waiter.join();
 
@@ -172,7 +197,8 @@ void VerifyWaitForShutdownWakesAllWaiters()
   for (int i = 0; i < 50 && readyCount.load() < 2; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (!WaitForShutdownHandler(SIGINT))
+    _exit(1);
   raise(SIGINT);
   for (int i = 0; i < 50 && completedCount.load() < 2; ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -184,8 +210,8 @@ void VerifyWaitForShutdownWakesAllWaiters()
   secondThread.join();
   _exit(0);
 }
-}  // namespace
 #endif
+}  // namespace
 
 //////////////////////////////////////////////////
 /// \brief waitUntil: predicate immediately returns true near-instantly.
@@ -298,7 +324,7 @@ TEST(WaitHelpersTest, WaitForTopicAlreadyAdvertised)
 TEST(WaitHelpersTest, waitForShutdownSIGINT)
 {
   std::thread aThread([]{transport::waitForShutdown();});
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ASSERT_TRUE(WaitForShutdownHandler(SIGINT));
   raise(SIGINT);
   aThread.join();
 }
@@ -310,7 +336,7 @@ TEST(WaitHelpersTest, waitForShutdownSIGINT)
 TEST(WaitHelpersTest, waitForShutdownSIGTERM)
 {
   std::thread aThread([]{transport::waitForShutdown();});
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ASSERT_TRUE(WaitForShutdownHandler(SIGTERM));
   raise(SIGTERM);
   aThread.join();
 }
@@ -325,7 +351,7 @@ TEST(WaitHelpersTest, waitForShutdownReEntryStress)
   for (int i = 0; i < 10; ++i)
   {
     std::thread aThread([]{transport::waitForShutdown();});
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(WaitForShutdownHandler(SIGINT));
     raise(SIGINT);
     aThread.join();
   }
