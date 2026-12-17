@@ -19,12 +19,12 @@
 #include <gz/msgs/int32.pb.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <thread>
 
 #ifndef _WIN32
-  #include <pthread.h>
   #include <unistd.h>
 #endif
 
@@ -62,150 +62,51 @@ bool WaitForShutdownHandler(const int _signal)
 }
 
 #ifndef _WIN32
-//////////////////////////////////////////////////
-void NoopSignalHandler(int)
-{
-}
+/// \brief Watchdog, in seconds, of the tests that run in a child process. A
+/// child that blocks is killed by SIGALRM and ASSERT_EXIT() reports it.
+constexpr unsigned int kWatchdogSec = 30;
 
 //////////////////////////////////////////////////
 void VerifyWaitForShutdownBurstSignalsStayNonBlocking()
 {
+  alarm(kWatchdogSec);
   std::thread waiter([] { transport::waitForShutdown(); });
   if (!WaitForShutdownHandler(SIGINT))
     _exit(1);
   raise(SIGINT);
   waiter.join();
 
-  std::atomic<int> signalCount{0};
-  std::atomic<bool> finished{false};
-  std::thread signalThread([&]
-  {
-    for (int i = 0; i < 200000; ++i)
-    {
-      raise(SIGINT);
-      signalCount.store(i + 1);
-    }
-    finished.store(true);
-  });
-
-  int lastCount = 0;
-  int stalledChecks = 0;
-  while (!finished.load())
-  {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    const int currentCount = signalCount.load();
-    if (currentCount == lastCount)
-    {
-      ++stalledChecks;
-      if (stalledChecks >= 10)
-        _exit(1);
-    }
-    else
-    {
-      stalledChecks = 0;
-      lastCount = currentCount;
-    }
-  }
-
-  signalThread.join();
+  // Nobody reads the pipe now: raise more signals than bytes fit in it.
+  for (int i = 0; i < 200000; ++i)
+    raise(SIGINT);
   _exit(0);
 }
 
 //////////////////////////////////////////////////
 void VerifyWaitForShutdownPreservesErrno()
 {
-  struct sigaction action = {};
-  action.sa_handler = NoopSignalHandler;
-  sigemptyset(&action.sa_mask);
-  sigaction(SIGUSR1, &action, nullptr);
-
+  alarm(kWatchdogSec);
   std::thread waiter([] { transport::waitForShutdown(); });
   if (!WaitForShutdownHandler(SIGINT))
     _exit(1);
   raise(SIGINT);
   waiter.join();
 
-  std::atomic<int> signalCount{0};
-  std::atomic<bool> finished{false};
-  std::atomic<bool> stopRequested{false};
-  std::atomic<int> observedErrno{0};
-  std::thread signalThread([&]
-  {
-    errno = EBUSY;
-    for (int i = 0; i < 200000; ++i)
-    {
-      raise(SIGINT);
-      signalCount.store(i + 1);
-      if (stopRequested.load())
-        break;
-    }
-    observedErrno.store(errno);
-    finished.store(true);
-  });
-
-  int lastCount = 0;
-  int stalledChecks = 0;
-  while (!finished.load())
-  {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    const int currentCount = signalCount.load();
-    if (currentCount == lastCount)
-    {
-      ++stalledChecks;
-      if (stalledChecks >= 10)
-      {
-        stopRequested.store(true);
-        pthread_kill(signalThread.native_handle(), SIGUSR1);
-        break;
-      }
-    }
-    else
-    {
-      stalledChecks = 0;
-      lastCount = currentCount;
-    }
-  }
-
-  for (int i = 0; i < 50 && !finished.load(); ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-  if (finished.load())
-  {
-    signalThread.join();
-    _exit(observedErrno.load() == EBUSY ? 0 : 1);
-  }
-
-  _exit(1);
+  errno = EBUSY;
+  for (int i = 0; i < 200000; ++i)
+    raise(SIGINT);
+  _exit(errno == EBUSY ? 0 : 1);
 }
 
 //////////////////////////////////////////////////
 void VerifyWaitForShutdownWakesAllWaiters()
 {
-  std::atomic<int> readyCount{0};
-  std::atomic<int> completedCount{0};
-
-  auto waiter = [&]
-  {
-    ++readyCount;
-    transport::waitForShutdown();
-    ++completedCount;
-  };
-
-  std::thread firstThread(waiter);
-  std::thread secondThread(waiter);
-
-  for (int i = 0; i < 50 && readyCount.load() < 2; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
+  alarm(kWatchdogSec);
+  std::thread firstThread([] { transport::waitForShutdown(); });
+  std::thread secondThread([] { transport::waitForShutdown(); });
   if (!WaitForShutdownHandler(SIGINT))
     _exit(1);
   raise(SIGINT);
-  for (int i = 0; i < 50 && completedCount.load() < 2; ++i)
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
-  if (completedCount.load() != 2)
-    _exit(1);
-
   firstThread.join();
   secondThread.join();
   _exit(0);
