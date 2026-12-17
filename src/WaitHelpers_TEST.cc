@@ -127,9 +127,11 @@ void SignalHandlerPreservesErrno()
   if (closed != 1)
     _exit(2);
 
+  // With no write end left, the waiter reads end-of-file and returns.
+  waiter.join();
+
   errno = EBUSY;
   raise(SIGINT);
-  // The waiter is still blocked: leave without joining it.
   _exit(errno == EBUSY ? 0 : 3);
 }
 
@@ -314,11 +316,26 @@ TEST(WaitHelpersTest, waitForShutdownSignalsDoNotBlock)
       ::testing::ExitedWithCode(0), "");
 }
 
+// GCC defines __SANITIZE_THREAD__ and clang has
+// __has_feature(thread_sanitizer) in a ThreadSanitizer build.
+#if defined(__SANITIZE_THREAD__)
+  #define GZ_TRANSPORT_TSAN_BUILD
+#elif defined(__has_feature)
+  #if __has_feature(thread_sanitizer)
+    #define GZ_TRANSPORT_TSAN_BUILD
+  #endif
+#endif
+
 //////////////////////////////////////////////////
 /// \brief The signal handler does not change the errno of the interrupted
 /// thread, even when its own write() fails.
 TEST(WaitHelpersTest, waitForShutdownSignalHandlerPreservesErrno)
 {
+#ifdef GZ_TRANSPORT_TSAN_BUILD
+  GTEST_SKIP() << "ThreadSanitizer saves and restores errno around signal "
+               << "handlers, so this check cannot fail, and it reports the "
+               << "close() of a descriptor that another thread created.";
+#endif
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   ASSERT_EXIT(SignalHandlerPreservesErrno(),
       ::testing::ExitedWithCode(0), "");
