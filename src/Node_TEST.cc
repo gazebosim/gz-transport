@@ -16,14 +16,22 @@
 */
 #include <google/protobuf/text_format.h>
 
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <ignition/msgs.hh>
+
+#ifndef _WIN32
+  #include <fcntl.h>
+  #include <unistd.h>
+#endif
 
 #include "gtest/gtest.h"
 #include "gz/transport/AdvertiseOptions.hh"
@@ -2288,45 +2296,212 @@ TEST(NodePubTest, DestructionOrder)
   }
 }
 
+namespace
+{
 //////////////////////////////////////////////////
-/// \brief Create a separate thread, block it calling waitForShutdown() and
+/// \brief Wait until waitForShutdown() can catch a signal. Raising it earlier
+/// would run the default action and kill the test.
+/// \param[in] _signal The signal to wait for: SIGINT or SIGTERM.
+/// \return True when the handler is installed.
+bool WaitForShutdownHandler(const int _signal)
+{
+#ifdef _WIN32
+  // The handler cannot be queried without replacing it: give the waiter
+  // time to install it.
+  (void)_signal;
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  return true;
+#else
+  for (int i = 0; i < 500; ++i)
+  {
+    struct sigaction action = {};
+    sigaction(_signal, nullptr, &action);
+    if (action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN)
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+#endif
+}
+
+#ifndef _WIN32
+/// \brief Watchdog, in seconds, of the tests that run in a child process. A
+/// child that blocks is killed by SIGALRM and ASSERT_EXIT() reports it.
+constexpr unsigned int kWatchdogSec = 30;
+
+//////////////////////////////////////////////////
+/// \brief Child process body: after a shutdown, raise more signals than
+/// bytes fit in a pipe while nobody reads it. The handler must not block.
+void SignalsDoNotBlock()
+{
+  alarm(kWatchdogSec);
+  std::thread waiter([] { transport::waitForShutdown(); });
+  if (!WaitForShutdownHandler(SIGINT))
+    _exit(1);
+  raise(SIGINT);
+  waiter.join();
+
+  for (int i = 0; i < 200000; ++i)
+    raise(SIGINT);
+  _exit(0);
+}
+
+//////////////////////////////////////////////////
+/// \brief The file descriptors that are open in this process.
+/// \return The open descriptors below 1024.
+std::set<int> OpenFds()
+{
+  std::set<int> fds;
+  for (int fd = 0; fd < 1024; ++fd)
+  {
+    if (fcntl(fd, F_GETFD) != -1)
+      fds.insert(fd);
+  }
+  return fds;
+}
+
+//////////////////////////////////////////////////
+/// \brief Child process body: make the write() of the signal handler fail
+/// and check that the interrupted code keeps its errno. The write fails
+/// because this function closes the descriptor that the handler writes to,
+/// like a program that closes every descriptor it does not know about.
+/// The exit code tells which check failed.
+void SignalHandlerPreservesErrno()
+{
+  alarm(kWatchdogSec);
+  const std::set<int> before = OpenFds();
+  std::thread waiter([] { transport::waitForShutdown(); });
+  if (!WaitForShutdownHandler(SIGINT))
+    _exit(1);
+
+  // The only write-only descriptor that waitForShutdown() opened is the one
+  // that the handler uses.
+  int closed = 0;
+  for (const int fd : OpenFds())
+  {
+    if (before.count(fd) == 0 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+    {
+      close(fd);
+      ++closed;
+    }
+  }
+  if (closed != 1)
+    _exit(2);
+
+  // With no write end left, the waiter reads end-of-file and returns.
+  waiter.join();
+
+  errno = EBUSY;
+  raise(SIGINT);
+  _exit(errno == EBUSY ? 0 : 3);
+}
+
+//////////////////////////////////////////////////
+/// \brief Child process body: two threads call waitForShutdown(). None may
+/// return before the signal. After one signal both must return, and so must a
+/// later call. The exit code tells which check failed.
+/// \param[in] _signal The signal to raise: SIGINT or SIGTERM.
+void WakesAllWaiters(const int _signal)
+{
+  alarm(kWatchdogSec);
+  std::atomic<int> returned{0};
+  auto waiter = [&returned]
+  {
+    transport::waitForShutdown();
+    ++returned;
+  };
+  std::thread firstThread(waiter);
+  std::thread secondThread(waiter);
+  if (!WaitForShutdownHandler(_signal))
+    _exit(1);
+
+  // Nobody asked for a shutdown yet. A waiter that does not block would
+  // have returned by the end of this pause.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (returned != 0)
+    _exit(2);
+
+  raise(_signal);
+  firstThread.join();
+  secondThread.join();
+
+  // Shutdown stays requested: this call must not block.
+  transport::waitForShutdown();
+  _exit(0);
+}
+#endif
+}  // namespace
+
+//////////////////////////////////////////////////
+/// \brief Create a separate thread, block it by calling waitForShutdown() and
 /// emit a SIGINT signal. Check that the transport library captures the signal
 /// and is able to terminate.
 TEST(NodeTest, waitForShutdownSIGINT)
 {
   std::thread aThread([]{transport::waitForShutdown();});
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  ASSERT_TRUE(WaitForShutdownHandler(SIGINT));
   raise(SIGINT);
   aThread.join();
 }
 
+#ifndef _WIN32
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wswitch-default"
+#endif
 //////////////////////////////////////////////////
-/// \brief Create a separate thread, block it calling waitForShutdown() and
-/// emit a SIGTERM signal. Check that the transport library captures the signal
-/// and is able to terminate.
-TEST(NodeTest, waitForShutdownSIGTERM)
+/// \brief One shutdown signal, SIGINT or SIGTERM, releases every thread
+/// blocked in waitForShutdown() and makes any later call return immediately.
+/// Each signal runs in its own process because shutdown stays requested: in
+/// one process only the first signal can find a blocked waiter.
+TEST(NodeTest, waitForShutdownWakesAllWaiters)
 {
-  std::thread aThread([]{transport::waitForShutdown();});
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  raise(SIGTERM);
-  aThread.join();
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(WakesAllWaiters(SIGINT),
+      ::testing::ExitedWithCode(0), "");
+  ASSERT_EXIT(WakesAllWaiters(SIGTERM),
+      ::testing::ExitedWithCode(0), "");
 }
 
 //////////////////////////////////////////////////
-/// \brief Stress-test re-entry into waitForShutdown(). The implementation
-/// keeps a process-wide self-pipe alive across calls; this test loops the
-/// wait-and-signal cycle to flush out edge cases in the persistent state
-/// (e.g. left-over bytes in the pipe, handler installation order).
-TEST(NodeTest, waitForShutdownReEntryStress)
+/// \brief Signals that arrive when nobody is waiting do not block the
+/// signal handler.
+TEST(NodeTest, waitForShutdownSignalsDoNotBlock)
 {
-  for (int i = 0; i < 10; ++i)
-  {
-    std::thread aThread([]{transport::waitForShutdown();});
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    raise(SIGINT);
-    aThread.join();
-  }
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(SignalsDoNotBlock(),
+      ::testing::ExitedWithCode(0), "");
 }
+
+// GCC defines __SANITIZE_THREAD__ and clang has
+// __has_feature(thread_sanitizer) in a ThreadSanitizer build.
+#if defined(__SANITIZE_THREAD__)
+  #define GZ_TRANSPORT_TSAN_BUILD
+#elif defined(__has_feature)
+  #if __has_feature(thread_sanitizer)
+    #define GZ_TRANSPORT_TSAN_BUILD
+  #endif
+#endif
+
+//////////////////////////////////////////////////
+/// \brief The signal handler does not change the errno of the interrupted
+/// thread, even when its own write() fails.
+TEST(NodeTest, waitForShutdownSignalHandlerPreservesErrno)
+{
+#ifdef GZ_TRANSPORT_TSAN_BUILD
+  // ThreadSanitizer saves and restores errno around signal handlers, so this
+  // check cannot fail, and it reports the close() of a descriptor that
+  // another thread created.
+  return;
+#endif
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  ASSERT_EXIT(SignalHandlerPreservesErrno(),
+      ::testing::ExitedWithCode(0), "");
+}
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+#endif
 
 //////////////////////////////////////////////////
 /// \brief Test topic statistics with no statistics available.
