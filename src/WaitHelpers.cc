@@ -129,7 +129,13 @@ void waitForShutdown()
   {
     auto n = gzRead(g_shutdownReadFd, &c, 1);
     if (n == 1)
+    {
+      // Put the byte back so every other waiter, and any later call, also
+      // returns: shutdown stays requested once it has been signaled.
+      auto w = gzWrite(g_shutdownWriteFd.load(), &c, 1);
+      (void)w;
       break;
+    }
     if (n < 0 && errno == EINTR)
       continue;
     break;  // EOF or unrecoverable error
