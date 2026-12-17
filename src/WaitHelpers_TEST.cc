@@ -87,17 +87,21 @@ void SignalsDoNotBlockAndPreserveErrno()
 
 //////////////////////////////////////////////////
 /// \brief Child process body: block two threads in waitForShutdown() and
-/// raise one signal. Both must return.
-void WakesAllWaiters()
+/// raise one signal. Both must return, and so must a later call.
+/// \param[in] _signal The signal to raise: SIGINT or SIGTERM.
+void WakesAllWaiters(const int _signal)
 {
   alarm(kWatchdogSec);
   std::thread firstThread([] { transport::waitForShutdown(); });
   std::thread secondThread([] { transport::waitForShutdown(); });
-  if (!WaitForShutdownHandler(SIGINT))
+  if (!WaitForShutdownHandler(_signal))
     _exit(1);
-  raise(SIGINT);
+  raise(_signal);
   firstThread.join();
   secondThread.join();
+
+  // Shutdown stays requested: this call must not block.
+  transport::waitForShutdown();
   _exit(0);
 }
 #endif
@@ -253,12 +257,16 @@ TEST(WaitHelpersTest, waitForShutdownReEntryStress)
 #pragma clang diagnostic ignored "-Wswitch-default"
 #endif
 //////////////////////////////////////////////////
-/// \brief One shutdown signal releases every thread blocked in
-/// waitForShutdown().
+/// \brief One shutdown signal, SIGINT or SIGTERM, releases every thread
+/// blocked in waitForShutdown() and makes any later call return immediately.
+/// Each signal runs in its own process: shutdown stays requested, so in this
+/// process only the first test that raises a signal finds a blocked waiter.
 TEST(WaitHelpersTest, waitForShutdownWakesAllWaiters)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  ASSERT_EXIT(WakesAllWaiters(),
+  ASSERT_EXIT(WakesAllWaiters(SIGINT),
+      ::testing::ExitedWithCode(0), "");
+  ASSERT_EXIT(WakesAllWaiters(SIGTERM),
       ::testing::ExitedWithCode(0), "");
 }
 
