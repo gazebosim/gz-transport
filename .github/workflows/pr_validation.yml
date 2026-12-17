@@ -1,0 +1,27 @@
+name: PR Metadata Validation
+on:
+  pull_request:
+    branches: [main, gz-transport15]
+    # labeled/unlabeled re-run the check when the no-changelog label changes
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate changelog entries
+        # gazebo-tooling/pr-data-action#3 (jrivero/conventional-commits)
+        # TODO: pin to a tag once that PR is merged
+        uses: gazebo-tooling/pr-data-action@5a2df89f57c9abd3aab2739b186e0002d30b8c37
+        with:
+          changelog-dir: '.changelog'
+          # Forward ports and release PRs need no entry
+          skip-label: 'no-changelog'
