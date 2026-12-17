@@ -39,6 +39,8 @@ namespace gz::transport
   /// Shutdown stays requested once a signal is received: a single signal
   /// releases every thread blocked in this function, and any later call
   /// returns immediately.
+  /// If the resources needed to wait cannot be created, this function prints
+  /// an error and returns immediately.
   void GZ_TRANSPORT_VISIBLE waitForShutdown();
 
   /// \brief Block until a predicate becomes true or a timeout expires.

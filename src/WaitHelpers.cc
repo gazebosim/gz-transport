@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
+#include <iostream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -128,7 +129,13 @@ void waitForShutdown()
     g_shutdownWriteFd.store(fds[1]);
   });
   if (g_shutdownReadFd < 0)
+  {
+    // The pipe is created only once, so this call and every later one
+    // cannot wait. Say so instead of looking like a shutdown request.
+    std::cerr << "waitForShutdown(): Unable to create the shutdown pipe. "
+              << "Returning without waiting for a signal." << std::endl;
     return;
+  }
 
   // Install handlers AFTER the pipe exists so a signal arriving between
   // the two calls cannot find an uninitialized pipe.
