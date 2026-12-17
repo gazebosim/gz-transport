@@ -2438,6 +2438,9 @@ void WakesAllWaiters(const int _signal)
 /// and is able to terminate.
 TEST(NodeTest, waitForShutdownSIGINT)
 {
+  // Other tests of this file leave their own handler installed, and
+  // WaitForShutdownHandler() would take it for the one of waitForShutdown().
+  std::signal(SIGINT, SIG_DFL);
   std::thread aThread([]{transport::waitForShutdown();});
   ASSERT_TRUE(WaitForShutdownHandler(SIGINT));
   raise(SIGINT);
