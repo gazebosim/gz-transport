@@ -54,6 +54,33 @@ The following symbols are not allowed as part of the topic name: `@`, `:=`, `~`.
 | `@`myTopic  | Invalid  | Symbol `@` not allowed        |
 | myTopic:=   | Invalid  | Symbol `:=` not allowed       |
 
+## Measuring topic frequency
+
+To measure how often messages arrive at a subscriber, run
+
+~~~sh
+gz topic -f -t /image
+~~~
+
+The default time source is `arrival`. For messages with a stamped
+`gz.msgs.Header`, you can instead measure the time between successive
+`header.stamp` values in the messages you receive.
+
+~~~sh
+gz topic -f -t /image --time-source header
+~~~
+
+For example, a camera that stamps images at 30 Hz in simulation time
+can deliver about 15 images per wall-clock second when the simulation runs
+at half speed. Header time reports 30 Hz if the subscriber receives every
+image. The publisher chooses the clock used for the stamps.
+
+Use header time with a single, consistently stamped stream. Missing or
+invalid stamps, repeated stamps and backwards time jumps restart the
+measurement window. The command warns once and waits for ten consecutive
+positive intervals without switching clocks. Message types without a
+`gz.msgs.Header` header can only be measured by arrival time.
+
 ## Topic scope
 
 A topic can be optionally advertised with a scope. A scope allows you to set the

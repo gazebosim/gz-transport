@@ -15,15 +15,23 @@
  *
 */
 
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/dynamic_message.h>
 #include <google/protobuf/text_format.h>
 #include "gtest/gtest.h"
+#include <gz/msgs/empty.pb.h>
 #include <gz/msgs/int32.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
 
+#include <cstdint>
 #include <future>
+#include <memory>
 #include <string>
 #include <iostream>
 #include <sstream>
+#include <utility>
+#include <vector>
 
 #include "gz.hh"
 #include "gz/transport/Node.hh"
@@ -558,6 +566,314 @@ TEST(gzTest, cmdTopicEchoOutputFormats)
   EXPECT_EQ("{\"data\":10}\n", jsonOutput.get());
 
   clearIOStreams(stdOutBuffer, stdErrBuffer);
+
+  restoreIO();
+}
+
+//////////////////////////////////////////////////
+namespace
+{
+/// \brief An Int32 message with header.stamp set.
+msgs::Int32 stamped(int64_t _sec, int32_t _nsec)
+{
+  msgs::Int32 msg;
+  msg.mutable_header()->mutable_stamp()->set_sec(_sec);
+  msg.mutable_header()->mutable_stamp()->set_nsec(_nsec);
+  return msg;
+}
+
+/// \brief Message types built at runtime in their own descriptor pool, as
+/// dynamically loaded types are, plus variants with malformed headers.
+class RuntimeTypes
+{
+  /// \brief Constructor.
+  /// \param[in] _secType Field type used for gz.msgs.Time.sec.
+  public: explicit RuntimeTypes(const std::string &_secType = "TYPE_INT64")
+  {
+    std::string gzProto = R"(
+      name: "runtime_gz.proto" package: "gz.msgs" syntax: "proto3"
+      message_type { name: "Time"
+        field { name: "sec" number: 1 label: LABEL_OPTIONAL type: SEC_TYPE }
+        field { name: "nsec" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 }
+      }
+      message_type { name: "Header"
+        field { name: "stamp" number: 1 label: LABEL_OPTIONAL
+                type: TYPE_MESSAGE type_name: ".gz.msgs.Time" }
+      })";
+    gzProto.replace(gzProto.find("SEC_TYPE"), 8, _secType);
+    const std::string testProto = R"(
+      name: "runtime_test.proto" package: "test" syntax: "proto3"
+      dependency: "runtime_gz.proto"
+      message_type { name: "Sensor"
+        field { name: "header" number: 1 label: LABEL_OPTIONAL
+                type: TYPE_MESSAGE type_name: ".gz.msgs.Header" }
+      }
+      message_type { name: "NoHeader"
+        field { name: "data" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 }
+      }
+      message_type { name: "ScalarHeader"
+        field { name: "header" number: 1 label: LABEL_OPTIONAL
+                type: TYPE_INT32 }
+      }
+      message_type { name: "RepeatedHeader"
+        field { name: "header" number: 1 label: LABEL_REPEATED
+                type: TYPE_MESSAGE type_name: ".gz.msgs.Header" }
+      }
+      message_type { name: "OtherHeader"
+        field { name: "stamp" number: 1 label: LABEL_OPTIONAL
+                type: TYPE_MESSAGE type_name: ".gz.msgs.Time" }
+      }
+      message_type { name: "WrongHeader"
+        field { name: "header" number: 1 label: LABEL_OPTIONAL
+                type: TYPE_MESSAGE type_name: ".test.OtherHeader" }
+      })";
+    for (const auto &text : {gzProto, testProto})
+    {
+      google::protobuf::FileDescriptorProto file;
+      EXPECT_TRUE(google::protobuf::TextFormat::ParseFromString(text, &file));
+      EXPECT_NE(nullptr, this->pool.BuildFile(file));
+    }
+  }
+
+  /// \brief Parse the serialized form of a message as another type.
+  /// \param[in] _type Full name of the runtime type.
+  /// \param[in] _msg Message to reinterpret.
+  /// \return The parsed message.
+  public: std::unique_ptr<transport::ProtoMsg> Parse(
+      const std::string &_type, const transport::ProtoMsg &_msg)
+  {
+    const auto *desc = this->pool.FindMessageTypeByName(_type);
+    EXPECT_NE(nullptr, desc) << _type;
+    std::unique_ptr<transport::ProtoMsg> msg(
+        this->factory.GetPrototype(desc)->New());
+    EXPECT_TRUE(msg->ParseFromString(_msg.SerializeAsString()));
+    EXPECT_NE(msg->GetDescriptor()->file()->pool(),
+              msgs::Int32::descriptor()->file()->pool());
+    return msg;
+  }
+
+  /// \brief Pool holding the runtime types.
+  private: google::protobuf::DescriptorPool pool;
+
+  /// \brief Factory for messages of the runtime types.
+  private: google::protobuf::DynamicMessageFactory factory{&pool};
+};
+}  // namespace
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyHeaderTime)
+{
+  std::ostringstream out, err;
+  auto receive = transport::topicFrequencyCallback(true, out, err);
+
+  // Zero is a valid first stamp. Ten intervals need eleven samples.
+  for (int i = 0; i < 10; ++i)
+    receive(stamped(0, i * 10000000));
+  EXPECT_TRUE(out.str().empty());
+  receive(stamped(0, 100000000));
+  EXPECT_NE(std::string::npos, out.str().find("time source: header.stamp\n"));
+  EXPECT_NE(std::string::npos, out.str().find(
+      "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+
+  // The last stamp starts the next window. Alternate 10 and 30 ms gaps.
+  out.str("");
+  int32_t nsec = 100000000;
+  for (int i = 1; i <= 10; ++i)
+    receive(stamped(0, nsec += (i % 2 ? 10000000 : 30000000)));
+  EXPECT_NE(std::string::npos, out.str().find(
+      "average rate: 50\nmin: 0.01s max: 0.03s std dev: 0.01s window: 10\n"));
+  EXPECT_TRUE(err.str().empty());
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyStampRange)
+{
+  // Negative seconds, a span longer than INT64_MAX nanoseconds and the
+  // largest representable stamp are all valid.
+  std::ostringstream out, err;
+  auto receive = transport::topicFrequencyCallback(true, out, err);
+  receive(stamped(-5000000000, 0));
+  for (int64_t sec = 5000000000; sec < 5000000009; ++sec)
+    receive(stamped(sec, 0));
+  receive(stamped(9223372036, 854775807));
+  EXPECT_NE(std::string::npos, out.str().find("min: 1s max: 1e+10s"));
+  EXPECT_TRUE(err.str().empty());
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyArrivalTime)
+{
+  std::ostringstream out, err;
+  auto receive = transport::topicFrequencyCallback(false, out, err);
+
+  // Arrival time samples eleven messages and reports on the twelfth.
+  for (int report = 0; report < 2; ++report)
+  {
+    out.str("");
+    for (int i = 0; i < 11; ++i)
+    {
+      receive(msgs::Empty());
+      EXPECT_TRUE(out.str().empty());
+    }
+    receive(msgs::Empty());
+    EXPECT_NE(std::string::npos, out.str().find("window: 10\n"));
+    EXPECT_EQ(std::string::npos, out.str().find("time source"));
+  }
+  EXPECT_TRUE(err.str().empty());
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyReport)
+{
+  // Arrival intervals can be zero on a coarse clock or negative after a
+  // clock step. min and max must come from the samples themselves.
+  const std::vector<std::pair<int64_t, std::string>> cases = {
+    {0, "average rate: inf\nmin: 0s max: 0s std dev: 0s window: 10\n"},
+    {-1000000,
+     "average rate: -1000\nmin: -0.001s max: -0.001s std dev: 0s window: 10\n"},
+    {10000000,
+     "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"},
+  };
+  for (const auto &[step, expected] : cases)
+  {
+    transport::FrequencySamples samples;
+    for (size_t i = 0; i < samples.size(); ++i)
+      samples[i] = 1700000000000000000 + static_cast<int64_t>(i) * step;
+    std::ostringstream out;
+    transport::printFrequencyReport(samples, false, out);
+    EXPECT_NE(std::string::npos, out.str().find(expected)) << out.str();
+  }
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyDynamicMessage)
+{
+  RuntimeTypes types;
+  std::ostringstream out, err;
+  auto receive = transport::topicFrequencyCallback(true, out, err);
+
+  // Cross a second boundary at a large epoch, 8 us apart. Converting to
+  // floating-point seconds before subtracting would lose this precision.
+  for (int i = -5; i <= 5; ++i)
+  {
+    receive(*types.Parse("test.Sensor", i < 0 ?
+        stamped(1999999999, 1000000000 + i * 8000) :
+        stamped(2000000000, i * 8000)));
+  }
+  EXPECT_NE(std::string::npos, out.str().find("average rate: 125000\n"
+      "min: 8e-06s max: 8e-06s std dev: 0s window: 10\n"));
+  EXPECT_TRUE(err.str().empty());
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyRestart)
+{
+  // A repeated stamp and a rewind both start a new window.
+  for (int32_t restart : {90000000, 0})
+  {
+    SCOPED_TRACE(restart);
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    for (int i = 0; i < 10; ++i)
+      receive(stamped(0, i * 10000000));
+    for (int i = 0; i <= 10; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(0, restart + i * 20000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find("average rate: 50\n"));
+    const std::string warning = "Non-increasing header.stamp on "
+        "gz.msgs.Int32. Restarting frequency window.\n";
+    EXPECT_EQ(warning, err.str());
+
+    // A rewind right after a report also restarts, without a new warning.
+    out.str("");
+    for (int i = 0; i <= 10; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(0, i * 25000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find("average rate: 40\n"));
+    EXPECT_EQ(warning, err.str());
+  }
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyRejectedMessages)
+{
+  // A rejected message warns by itself, is not a sample, and discards the
+  // partial window, so eleven valid stamps are needed after it.
+  auto expectRejected = [](const transport::ProtoMsg &_msg,
+                           const std::string &_warning)
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    for (int i = 0; i < 5; ++i)
+      receive(stamped(0, i * 10000000));
+    receive(_msg);
+    EXPECT_EQ(_warning, err.str());
+    for (int i = 0; i <= 10; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(1, i * 10000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find("average rate: 100\n"));
+  };
+
+  // The type has header.stamp, but the value is missing or invalid.
+  for (const char *text : {
+      "",
+      "header {}",
+      "header { stamp { nsec: -1 } }",
+      "header { stamp { nsec: -2147483648 } }",
+      "header { stamp { nsec: 1000000000 } }",
+      "header { stamp { sec: -9223372036854775808 } }",
+      "header { stamp { sec: 9223372036854775807 } }",
+      "header { stamp { sec: 9223372036 nsec: 854775808 } }"})
+  {
+    SCOPED_TRACE(text);
+    msgs::Int32 msg;
+    ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(text, &msg));
+    expectRejected(msg, "Missing or invalid header.stamp on gz.msgs.Int32. "
+                        "Restarting frequency window.\n");
+  }
+
+  // The type has no usable gz.msgs.Header header.stamp.
+  const std::string noField =
+      " has no header.stamp field. Use --time-source arrival for this topic.\n";
+  expectRejected(msgs::Empty(), "gz.msgs.Empty" + noField);
+  RuntimeTypes types;
+  for (const char *type : {"test.NoHeader", "test.ScalarHeader"})
+  {
+    SCOPED_TRACE(type);
+    expectRejected(*types.Parse(type, msgs::Empty()), type + noField);
+  }
+  for (const char *type : {"test.RepeatedHeader", "test.WrongHeader"})
+  {
+    SCOPED_TRACE(type);
+    expectRejected(*types.Parse(type, stamped(1, 0)), type + noField);
+  }
+  RuntimeTypes int32Sec("TYPE_INT32");
+  expectRejected(*int32Sec.Parse("test.Sensor", stamped(1, 0)),
+                 "test.Sensor" + noField);
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, cmdTopicFrequencyInvalidTopic)
+{
+  std::stringstream stdOutBuffer;
+  std::stringstream stdErrBuffer;
+  redirectIO(stdOutBuffer, stdErrBuffer);
+
+  cmdTopicFrequency(nullptr, true);
+  EXPECT_EQ("Invalid topic. Topic must not be empty.\n", stdErrBuffer.str());
+  EXPECT_TRUE(stdOutBuffer.str().empty());
+
+  clearIOStreams(stdOutBuffer, stdErrBuffer);
+
+  cmdTopicFrequency("", true);
+  EXPECT_EQ("Invalid topic. Topic must not be empty.\n", stdErrBuffer.str());
+  EXPECT_TRUE(stdOutBuffer.str().empty());
 
   restoreIO();
 }
