@@ -71,6 +71,8 @@ GZ_TOPIC_COMPLETION_LIST="
   -l --list
   -i --info
   -e --echo
+  -f --frequency
+  --time-source
   -p --pub
   -v --version
   --json-output
@@ -108,7 +110,29 @@ function _gz_service
 
 function _gz_topic
 {
-  __get_comp_from_list "$GZ_TOPIC_COMPLETION_LIST"
+  local cur=${COMP_WORDS[COMP_CWORD]} prev="" prev2="" prefix=""
+  ((COMP_CWORD > 0)) && prev=${COMP_WORDS[COMP_CWORD-1]}
+  ((COMP_CWORD > 1)) && prev2=${COMP_WORDS[COMP_CWORD-2]}
+
+  # Complete --time-source values. Depending on COMP_WORDBREAKS, bash passes
+  # "--time-source=VALUE" as one word or splits it around "=".
+  [[ $prev == "=" && $prev2 == --time-source ]] && prev=$prev2
+  if [[ $prev != --time-source ]]; then
+    if [[ $cur != --time-source=* ]]; then
+      __get_comp_from_list "$GZ_TOPIC_COMPLETION_LIST"
+      return
+    fi
+    prefix=--time-source=
+    cur=${cur#"$prefix"}
+  fi
+
+  local value
+  COMPREPLY=()
+  for value in arrival header; do
+    if [[ $value == "$cur"* ]]; then
+      COMPREPLY+=("$prefix$value")
+    fi
+  done
 }
 
 # This searches the current list of typed words for one of the subcommands
