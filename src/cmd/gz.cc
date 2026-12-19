@@ -54,6 +54,12 @@
 #include "gz/transport/Node.hh"
 #include "gz/transport/WaitHelpers.hh"
 
+// Windows headers included via Node.hh define GetMessage as GetMessageA,
+// which collides with google::protobuf::Reflection::GetMessage.
+#ifdef GetMessage
+#undef GetMessage
+#endif
+
 namespace gz::transport
 {
 //////////////////////////////////////////////////
