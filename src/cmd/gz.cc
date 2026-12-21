@@ -27,6 +27,7 @@
 #include <ctime>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -554,15 +555,22 @@ std::optional<int64_t> headerTime(const ProtoMsg &_msg,
 
   const auto &stamp =
       header.GetReflection()->GetMessage(header, _fields.stamp);
-  const int64_t s = stamp.GetReflection()->GetInt64(stamp, _fields.sec);
-  const int32_t ns = stamp.GetReflection()->GetInt32(stamp, _fields.nsec);
+  int64_t s = stamp.GetReflection()->GetInt64(stamp, _fields.sec);
+  int32_t ns = stamp.GetReflection()->GetInt32(stamp, _fields.nsec);
+  constexpr int32_t billion = 1000000000;
+  if (ns <= -billion || ns >= billion || (s > 0 && ns < 0))
+    return std::nullopt;
 
-  // Accept normalized stamps whose nanosecond count fits in int64. The
-  // lower bound is conservative: sec >= INT64_MIN / 1e9.
-  constexpr int64_t billion = 1000000000;
-  if (ns < 0 || ns >= billion || s < INT64_MIN / billion ||
-      s > INT64_MAX / billion ||
-      (s == INT64_MAX / billion && ns > INT64_MAX % billion))
+  // gz::msgs::Set splits negative durations towards zero. Accept both
+  // (0, -50000000) and (-1, 950000000) for -50 ms. Keeping the parts
+  // the same sign also makes the product safe at INT64_MIN.
+  if (s < 0 && ns > 0)
+  {
+    ++s;
+    ns -= billion;
+  }
+  if ((s < 0 && s < (INT64_MIN - ns) / billion) ||
+      (s > 0 && s > (INT64_MAX - ns) / billion))
   {
     return std::nullopt;
   }
@@ -574,27 +582,29 @@ std::optional<int64_t> headerTime(const ProtoMsg &_msg,
 void printFrequencyReport(const FrequencySamples &_samples, bool _useHeader,
                           std::ostream &_out)
 {
-  std::array<double, kFrequencySamples - 1> intervals;
-  for (size_t i = 0; i < intervals.size(); ++i)
+  // Subtract before converting to double to keep short intervals at large
+  // epochs. The magnitude can exceed INT64_MAX, even for valid stamps.
+  const auto elapsedNs = [](int64_t _from, int64_t _to)
   {
-    // Subtract before converting to seconds to keep sub-microsecond
-    // precision at large epochs. Header stamps can span the whole int64
-    // range, so their difference is taken as unsigned.
-    const double dt = _useHeader ?
-        static_cast<double>(static_cast<uint64_t>(_samples[i + 1]) -
-                            static_cast<uint64_t>(_samples[i])) :
-        static_cast<double>(_samples[i + 1] - _samples[i]);
-    intervals[i] = dt / 1e9;
-  }
+    const auto [lo, hi] = std::minmax(_from, _to);
+    const auto ns = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+    return _to < _from ? -static_cast<double>(ns) : static_cast<double>(ns);
+  };
 
-  // Welford's update, so identical intervals give exactly zero deviation.
-  double mean = 0.0;
+  // The intervals sum to the difference between the endpoints. A coarse
+  // or adjusted arrival clock can give zero elapsed time.
+  std::array<double, kFrequencySamples - 1> intervals;
+  const double meanNs = elapsedNs(_samples.front(), _samples.back()) /
+      static_cast<double>(intervals.size());
+  const double rate = _samples.front() == _samples.back() ?
+      std::numeric_limits<double>::infinity() : 1e9 / meanNs;
   double squares = 0.0;
   for (size_t i = 0; i < intervals.size(); ++i)
   {
-    const double delta = intervals[i] - mean;
-    mean += delta / static_cast<double>(i + 1);
-    squares += delta * (intervals[i] - mean);
+    const double ns = elapsedNs(_samples[i], _samples[i + 1]);
+    intervals[i] = ns / 1e9;
+    const double delta = ns - meanNs;
+    squares += delta * delta;
   }
   const auto [shortest, longest] =
       std::minmax_element(intervals.begin(), intervals.end());
@@ -604,10 +614,10 @@ void printFrequencyReport(const FrequencySamples &_samples, bool _useHeader,
     _out << "time source: header.stamp\n";
   for (size_t i = 0; i < intervals.size(); ++i)
     _out << "interval [" << i << "]:    " << intervals[i] << "s\n";
-  _out << "average rate: " << 1.0 / mean << "\n"
+  _out << "average rate: " << rate << "\n"
        << "min: " << *shortest << "s max: " << *longest
        << "s std dev: "
-       << std::sqrt(squares / static_cast<double>(intervals.size()))
+       << std::sqrt(squares / static_cast<double>(intervals.size())) / 1e9
        << "s window: " << intervals.size() << std::endl;
 }
 

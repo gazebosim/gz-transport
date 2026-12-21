@@ -75,10 +75,15 @@ can deliver about 15 images per wall-clock second when the simulation runs
 at half speed. Header time reports 30 Hz if the subscriber receives every
 image. The publisher chooses the clock used for the stamps.
 
+Both measurements use only the messages that reach the subscriber. For
+example, if every other image is dropped, the gaps between the stamps
+double. The rate alone cannot tell you where the images were lost.
+
 Use header time with a single, consistently stamped stream. Missing or
 invalid stamps, repeated stamps and backwards time jumps restart the
-measurement window. The command warns once and waits for ten consecutive
-positive intervals without switching clocks. Message types without a
+measurement window. A stamp of zero is valid, including after a simulation
+reset. The command warns once and waits for ten consecutive positive
+intervals without switching clocks. Message types without a
 `gz.msgs.Header` header can only be measured by arrival time.
 
 ## Topic scope

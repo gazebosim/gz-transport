@@ -20,10 +20,12 @@
 #include <google/protobuf/dynamic_message.h>
 #include <google/protobuf/text_format.h>
 #include "gtest/gtest.h"
+#include <gz/msgs/convert/StdTypes.hh>
 #include <gz/msgs/empty.pb.h>
 #include <gz/msgs/int32.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
 
+#include <chrono>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -686,17 +688,38 @@ TEST(gzTest, TopicFrequencyHeaderTime)
 }
 
 //////////////////////////////////////////////////
-TEST(gzTest, TopicFrequencyStampRange)
+TEST(gzTest, TopicFrequencyAcrossZero)
 {
-  // Negative seconds, a span longer than INT64_MAX nanoseconds and the
-  // largest representable stamp are all valid.
   std::ostringstream out, err;
   auto receive = transport::topicFrequencyCallback(true, out, err);
+  // Use Gazebo's own encoding. For -50 ms, Set gives (0, -50000000).
+  for (int i = -5; i <= 5; ++i)
+  {
+    msgs::Int32 msg;
+    msgs::Set(msg.mutable_header()->mutable_stamp(),
+              std::chrono::milliseconds(i * 10));
+    receive(msg);
+  }
+  EXPECT_TRUE(err.str().empty()) << err.str();
+  EXPECT_NE(std::string::npos, out.str().find(
+      "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyStampRange)
+{
+  std::ostringstream out, err;
+  auto receive = transport::topicFrequencyCallback(true, out, err);
+
+  // INT64_MIN and INT64_MIN + 1, using the two encodings of negative time.
+  receive(stamped(-9223372037, 145224192));
+  receive(stamped(-9223372036, -854775807));
+  // Cross a gap wider than INT64_MAX nanoseconds and finish at INT64_MAX.
   receive(stamped(-5000000000, 0));
-  for (int64_t sec = 5000000000; sec < 5000000009; ++sec)
+  for (int64_t sec = 5000000000; sec < 5000000007; ++sec)
     receive(stamped(sec, 0));
   receive(stamped(9223372036, 854775807));
-  EXPECT_NE(std::string::npos, out.str().find("min: 1s max: 1e+10s"));
+  EXPECT_NE(std::string::npos, out.str().find("min: 1e-09s max: 1e+10s"));
   EXPECT_TRUE(err.str().empty());
 }
 
@@ -743,6 +766,22 @@ TEST(gzTest, TopicFrequencyReport)
     transport::printFrequencyReport(samples, false, out);
     EXPECT_NE(std::string::npos, out.str().find(expected)) << out.str();
   }
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyClockStep)
+{
+  // A clock adjustment can put the last arrival back at the first.
+  // A running average of the intervals can leave a rounding residual.
+  transport::FrequencySamples samples{};
+  for (size_t i = 1; i + 1 < samples.size(); ++i)
+    samples[i] = static_cast<int64_t>(i) * 1000000;
+  std::ostringstream out;
+  transport::printFrequencyReport(samples, false, out);
+  EXPECT_NE(std::string::npos, out.str().find(
+      "average rate: inf\n"
+      "min: -0.009s max: 0.001s std dev: 0.003s window: 10\n"))
+      << out.str();
 }
 
 //////////////////////////////////////////////////
@@ -824,7 +863,10 @@ TEST(gzTest, TopicFrequencyRejectedMessages)
   for (const char *text : {
       "",
       "header {}",
-      "header { stamp { nsec: -1 } }",
+      "header { stamp { sec: 1 nsec: -1 } }",
+      "header { stamp { nsec: -1000000000 } }",
+      "header { stamp { sec: -9223372037 nsec: 145224191 } }",
+      "header { stamp { sec: -9223372036 nsec: -854775809 } }",
       "header { stamp { nsec: -2147483648 } }",
       "header { stamp { nsec: 1000000000 } }",
       "header { stamp { sec: -9223372036854775808 } }",
