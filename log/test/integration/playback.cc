@@ -21,8 +21,11 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <string>
 #include <system_error>
+#include <vector>
 
+#include <gz/msgs/int32.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
 
 #include <gz/transport/log/Log.hh>
@@ -751,29 +754,56 @@ bool WaitFor(const std::function<bool()> &_cond,
 }
 
 //////////////////////////////////////////////////
+/// \brief Write a log file with one gz.msgs.StringMsg per time.
+/// \param[in] _name Path of the log file.
+/// \param[in] _topic Topic of the messages.
+/// \param[in] _times Times of the messages.
+/// \return True on success.
+bool WriteLog(const std::string &_name, const std::string &_topic,
+              const std::vector<std::chrono::nanoseconds> &_times)
+{
+  gz::transport::log::Log log;
+  if (!log.Open(_name, std::ios_base::out))
+    return false;
+
+  gz::msgs::StringMsg msg;
+  msg.set_data("x");
+  const std::string data = msg.SerializeAsString();
+  for (const auto &time : _times)
+  {
+    if (!log.InsertMessage(time, _topic, "gz.msgs.StringMsg",
+          data.data(), data.size()))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
+/// \brief Path of a log file in the temp directory, removed if it exists.
+/// \param[in] _testName Name of the test.
+/// \return The path.
+std::string TempLogName(const std::string &_testName)
+{
+  const std::string name = (std::filesystem::temp_directory_path() /
+    ("playback" + _testName + "_" + partition + ".tlog")).string();
+  std::error_code ec;
+  std::filesystem::remove(name, ec);
+  return name;
+}
+
+//////////////////////////////////////////////////
 /// \brief Pause while playback waits for the next message. That message must
 /// not be published until playback resumes.
 TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(PauseWhileWaiting))
 {
   const std::string topic = "/pause_while_waiting";
-  const std::string logName = (std::filesystem::temp_directory_path() /
-    ("playbackPauseWhileWaiting_" + partition + ".tlog")).string();
-  std::error_code ec;
-  std::filesystem::remove(logName, ec);
+  const std::string logName = TempLogName("PauseWhileWaiting");
 
   // A log with two messages two seconds apart.
-  {
-    gz::transport::log::Log log;
-    ASSERT_TRUE(log.Open(logName, std::ios_base::out));
-    gz::msgs::StringMsg msg;
-    msg.set_data("x");
-    const std::string data = msg.SerializeAsString();
-    for (const auto time : {std::chrono::seconds(1), std::chrono::seconds(3)})
-    {
-      ASSERT_TRUE(log.InsertMessage(time, topic, "gz.msgs.StringMsg",
-        data.data(), data.size()));
-    }
-  }
+  ASSERT_TRUE(WriteLog(logName, topic,
+    {std::chrono::seconds(1), std::chrono::seconds(3)}));
 
   std::atomic<int> received{0};
   gz::transport::Node node;
@@ -807,6 +837,200 @@ TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(PauseWhileWaiting))
       std::chrono::milliseconds(1000)));
   }
 
+  std::error_code ec;
+  std::filesystem::remove(logName, ec);
+}
+
+//////////////////////////////////////////////////
+/// \brief Seek while playback waits for the next message. Playback must
+/// continue from the new position right away, not when the message it was
+/// waiting for was due.
+TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(SeekWhileWaiting))
+{
+  const std::string topic = "/seek_while_waiting";
+  const std::string logName = TempLogName("SeekWhileWaiting");
+
+  // The second message is due ten seconds after the first one.
+  ASSERT_TRUE(WriteLog(logName, topic,
+    {std::chrono::seconds(1), std::chrono::seconds(11),
+     std::chrono::seconds(12)}));
+
+  std::atomic<int> received{0};
+  gz::transport::Node node;
+  ASSERT_TRUE(node.SubscribeRaw(topic,
+    [&received](const char *, std::size_t,
+                const gz::transport::MessageInfo &)
+    {
+      ++received;
+    }));
+
+  // Scoped so playback closes the log before it is removed. Windows can't
+  // remove an open file.
+  {
+    gz::transport::log::Playback playback(logName);
+    ASSERT_EQ(1, playback.AddTopic(topic));
+    const auto handle = playback.Start();
+    ASSERT_NE(nullptr, handle);
+
+    ASSERT_TRUE(WaitFor([&received]{return received == 1;},
+      std::chrono::milliseconds(1500)));
+
+    // Jump to the second message, which is then published right away instead
+    // of ten seconds after the first one.
+    handle->Seek(std::chrono::seconds(10));
+    EXPECT_TRUE(WaitFor([&received]{return received == 2;},
+      std::chrono::milliseconds(3000)));
+
+    // The third one follows one second later.
+    EXPECT_TRUE(WaitFor([&received]{return received == 3;},
+      std::chrono::milliseconds(3000)));
+    handle->Stop();
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(logName, ec);
+}
+
+//////////////////////////////////////////////////
+/// \brief Seek past the last message. The playback position doesn't change.
+TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(SeekPastEnd))
+{
+  const std::string topic = "/seek_past_end";
+  const std::string logName = TempLogName("SeekPastEnd");
+
+  ASSERT_TRUE(WriteLog(logName, topic,
+    {std::chrono::seconds(1), std::chrono::seconds(2)}));
+
+  std::atomic<int> received{0};
+  gz::transport::Node node;
+  ASSERT_TRUE(node.SubscribeRaw(topic,
+    [&received](const char *, std::size_t,
+                const gz::transport::MessageInfo &)
+    {
+      ++received;
+    }));
+
+  // Scoped so playback closes the log before it is removed. Windows can't
+  // remove an open file.
+  {
+    gz::transport::log::Playback playback(logName);
+    ASSERT_EQ(1, playback.AddTopic(topic));
+    const auto handle = playback.Start();
+    ASSERT_NE(nullptr, handle);
+
+    ASSERT_TRUE(WaitFor([&received]{return received == 1;},
+      std::chrono::milliseconds(1500)));
+
+    // The position doesn't change.
+    const auto timeBeforeSeek = handle->CurrentTime();
+    handle->Seek(std::chrono::seconds(100));
+    EXPECT_EQ(timeBeforeSeek, handle->CurrentTime());
+
+    handle->WaitUntilFinished();
+    EXPECT_TRUE(WaitFor([&received]{return received == 2;},
+      std::chrono::milliseconds(1000)));
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(logName, ec);
+}
+
+//////////////////////////////////////////////////
+/// \brief Record and play back a message that serializes to zero bytes, such
+/// as a gz.msgs.Int32 with data 0.
+TEST(playback, GZ_UTILS_TEST_DISABLED_ON_MAC(ReplayEmptyMessage))
+{
+  const std::string topic = "/empty_message";
+  const std::string doneTopic = "/empty_message_done";
+  const std::string logName = TempLogName("ReplayEmptyMessage");
+
+  gz::msgs::Int32 msg;
+  msg.set_data(0);
+  ASSERT_EQ(0u, msg.ByteSizeLong());
+
+  // Declared before the node, so they outlive its subscriptions.
+  std::atomic<bool> done{false};
+  std::vector<MessageInformation> played;
+  gz::transport::Node node;
+
+  // Scoped so the recorder closes the log before it is read.
+  {
+    gz::transport::log::Recorder recorder;
+    ASSERT_EQ(gz::transport::log::RecorderError::SUCCESS,
+      recorder.AddTopic(topic));
+    ASSERT_EQ(gz::transport::log::RecorderError::SUCCESS,
+      recorder.Start(logName));
+
+    ASSERT_TRUE(node.SubscribeRaw(doneTopic,
+      [&done](const char *, std::size_t,
+              const gz::transport::MessageInfo &)
+      {
+        done = true;
+      }));
+
+    auto pub = node.Advertise<gz::msgs::Int32>(topic);
+    ASSERT_TRUE(pub);
+    auto donePub = node.Advertise<gz::msgs::Int32>(doneTopic);
+    ASSERT_TRUE(donePub);
+
+    // Messages are delivered in order within a process, so the recorder has
+    // the empty message once the second one arrives.
+    ASSERT_TRUE(pub.Publish(msg));
+    ASSERT_TRUE(donePub.Publish(msg));
+    ASSERT_TRUE(WaitFor([&done]{return done.load();},
+      std::chrono::milliseconds(2000)));
+    ASSERT_TRUE(node.Unsubscribe(doneTopic));
+
+    // Stop writes the queued messages.
+    recorder.Stop();
+  }
+
+  // Scoped so the log is closed before it is removed. Windows can't remove an
+  // open file.
+  {
+    gz::transport::log::Log log;
+    ASSERT_TRUE(log.Open(logName));
+    auto batch = log.QueryMessages();
+    auto iter = batch.begin();
+    ASSERT_NE(batch.end(), iter);
+    EXPECT_EQ(topic, iter->Topic());
+    EXPECT_EQ(msg.GetTypeName(), iter->Type());
+    EXPECT_TRUE(iter->Data().empty());
+    ++iter;
+    EXPECT_EQ(batch.end(), iter);
+  }
+
+  ASSERT_TRUE(node.SubscribeRaw(topic,
+    [&played](const char *_data, std::size_t _len,
+              const gz::transport::MessageInfo &_msgInfo)
+    {
+      TrackMessages(played, _data, _len, _msgInfo);
+    }));
+
+  {
+    gz::transport::log::Playback playback(logName);
+    ASSERT_EQ(1, playback.AddTopic(topic));
+    const auto handle = playback.Start();
+    ASSERT_NE(nullptr, handle);
+    handle->WaitUntilFinished();
+
+    EXPECT_TRUE(WaitFor([&played]
+      {
+        std::lock_guard<std::mutex> lock(dataMutex);
+        return played.size() == 1u;
+      },
+      std::chrono::milliseconds(2000)));
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(dataMutex);
+    ASSERT_EQ(1u, played.size());
+    EXPECT_EQ(topic, played[0].topic);
+    EXPECT_EQ(msg.GetTypeName(), played[0].type);
+    EXPECT_TRUE(played[0].data.empty());
+  }
+
+  std::error_code ec;
   std::filesystem::remove(logName, ec);
 }
 
