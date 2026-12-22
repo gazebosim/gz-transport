@@ -17,10 +17,13 @@
 #ifndef GZ_TRANSPORT_NODE_HH_
 #define GZ_TRANSPORT_NODE_HH_
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "gz/transport/AdvertiseOptions.hh"
 #include "gz/transport/config.hh"
@@ -48,6 +51,75 @@ namespace gz::transport
   //
   // Forward declarations.
   class NodePrivate;
+
+  namespace detail
+  {
+    // Require an exact result, even for void. Check invocation on the
+    // stored callable and construction from the actual forwarded argument.
+    // Exact mutable std::function lvalues already have their own overloads.
+    template<typename F, typename Result, typename... Args>
+    constexpr bool IsServiceCallback()
+    {
+      using Stored = std::decay_t<F>;
+      if constexpr (std::is_class_v<Stored> &&
+                    std::is_copy_constructible_v<Stored> &&
+                    std::is_constructible_v<Stored, F &&> &&
+                    !std::is_same_v<F, std::function<Result(Args...)> &> &&
+                    std::is_invocable_v<Stored &, Args...>)
+      {
+        return std::is_same_v<std::invoke_result_t<Stored &, Args...>, Result>;
+      }
+      return false;
+    }
+
+    template<typename F, typename Result, typename... Args>
+    using EnableServiceCallback = std::enable_if_t<
+        IsServiceCallback<F, Result, Args...>(), int>;
+
+    // Preserve existing conversions before considering operator(). Probe
+    // the overload set together. Checking convertibility to each
+    // std::function separately can instantiate a generic reply callback
+    // with a const request while considering a temporary std::function.
+    template<typename T>
+    struct SingleMessageCallback
+    {
+      static std::true_type Match(void (*)(const T &));
+      static std::true_type Match(bool (*)(T &));
+      static std::true_type Match(std::function<void(const T &)> &);
+      static std::true_type Match(std::function<bool(T &)> &);
+      static std::false_type Match(...);
+    };
+
+    // Only the two-argument Advertise call can advertise a topic.
+    template<typename T>
+    struct TwoArgumentAdvertise : SingleMessageCallback<T>
+    {
+      using SingleMessageCallback<T>::Match;
+      static std::true_type Match(const AdvertiseMessageOptions &);
+    };
+
+    template<typename T>
+    struct ResponseCallback
+    {
+      static std::true_type Match(void (*)(const T &, bool));
+      static std::true_type Match(std::function<void(const T &, bool)> &);
+      static std::false_type Match(...);
+    };
+
+    template<typename F, typename Overloads>
+    using EnableCallbackAdapter = std::enable_if_t<
+        !decltype(Overloads::Match(std::declval<F>()))::value, int>;
+
+    // Don't instantiate a generic reply callback with a const request.
+    template<typename F, typename T>
+    constexpr bool IsSingleMessageCallback()
+    {
+      if constexpr (IsServiceCallback<F, bool, T &>())
+        return true;
+      else
+        return IsServiceCallback<F, void, const T &>();
+    }
+  }
 
   /// \brief Get the capacity of the buffer (High Water Mark)
   /// that stores incoming Gazebo Transport messages. Note that this is a
@@ -491,6 +563,14 @@ namespace gz::transport
                            ReplyT &_reply)> _callback,
         const AdvertiseServiceOptions &_options = AdvertiseServiceOptions());
 
+    /// \brief Advertise with a callable returning bool for a request and reply.
+    public: template<typename RequestT, typename ReplyT, typename F,
+        detail::EnableServiceCallback<F, bool, const RequestT &, ReplyT &> = 0>
+    bool Advertise(
+        const std::string &_topic,
+        F &&_callback,
+        const AdvertiseServiceOptions &_options = AdvertiseServiceOptions());
+
     /// \brief Advertise a new service without input parameter.
     /// In this version the callback is a lambda function.
     ///
@@ -535,6 +615,29 @@ namespace gz::transport
         const std::string &_topic,
         std::function<void(const RequestT &_request)> &_callback,
         const AdvertiseServiceOptions &_options = AdvertiseServiceOptions());
+
+    /// \brief Advertise a single-message service with a copyable callable.
+    /// Specify MessageT explicitly. A bool(MessageT &) callback supplies
+    /// a reply and a void(const MessageT &) callback receives a request.
+    /// A callable taking the reply by value modifies only a copy.
+    /// Existing callback and publisher options conversions take precedence.
+    public: template<typename MessageT, typename F,
+        detail::EnableCallbackAdapter<F,
+            detail::TwoArgumentAdvertise<MessageT>> = 0,
+        std::enable_if_t<detail::IsSingleMessageCallback<F, MessageT>(),
+            int> = 0>
+    bool Advertise(const std::string &_topic, F &&_callback);
+
+    /// \brief Advertise a single-message service with explicit options.
+    public: template<typename MessageT, typename F,
+        detail::EnableCallbackAdapter<F,
+            detail::SingleMessageCallback<MessageT>> = 0,
+        std::enable_if_t<detail::IsSingleMessageCallback<F, MessageT>(),
+            int> = 0>
+    bool Advertise(
+        const std::string &_topic,
+        F &&_callback,
+        const AdvertiseServiceOptions &_options);
 
     /// \brief Advertise a new service.
     /// In this version the callback is a member function.
@@ -665,6 +768,17 @@ namespace gz::transport
         std::function<void(const ReplyT &_reply,
                            const bool _result)> &_callback);
 
+    /// \brief Request a service with a void response callback.
+    /// Specify both message types for a copyable callable accepting
+    /// (const ReplyT &, bool). Existing response conversions take precedence.
+    public: template<typename RequestT, typename ReplyT, typename F,
+        detail::EnableCallbackAdapter<F, detail::ResponseCallback<ReplyT>> = 0,
+        detail::EnableServiceCallback<F, void, const ReplyT &, bool> = 0>
+    bool Request(
+        const std::string &_topic,
+        const RequestT &_request,
+        F &&_callback);
+
     /// \brief Request a new service without input parameter using a
     /// non-blocking call.
     /// In this version the callback is a lambda function.
@@ -680,6 +794,16 @@ namespace gz::transport
         const std::string &_topic,
         std::function<void(const ReplyT &_reply,
                            const bool _result)> &_callback);
+
+    /// \brief Request a service without input with a void response callback.
+    /// Specify ReplyT for a copyable callable accepting (const ReplyT &, bool).
+    /// Existing response conversions take precedence.
+    public: template<typename ReplyT, typename F,
+        detail::EnableCallbackAdapter<F, detail::ResponseCallback<ReplyT>> = 0,
+        detail::EnableServiceCallback<F, void, const ReplyT &, bool> = 0>
+    bool Request(
+        const std::string &_topic,
+        F &&_callback);
 
     /// \brief Request a new service using a non-blocking call.
     /// In this version the callback is a member function.
