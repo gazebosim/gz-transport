@@ -84,6 +84,11 @@ namespace ignition::transport
   /// \brief Block the current thread until a SIGINT or SIGTERM is received.
   /// Note that this function registers a signal handler. Do not use this
   /// function if you want to manage yourself SIGINT/SIGTERM.
+  /// Shutdown stays requested once a signal is received: a single signal
+  /// releases every thread blocked in this function, and any later call
+  /// returns immediately.
+  /// If the resources needed to wait cannot be created, this function prints
+  /// an error and returns immediately.
   void IGNITION_TRANSPORT_VISIBLE waitForShutdown();
 
   /// \class Node Node.hh ignition/transport/Node.hh
