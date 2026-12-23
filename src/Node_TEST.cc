@@ -574,7 +574,6 @@ TEST(NodePubTest, CallablePublisherOptions)
 
   // Explicit service options make only the callback interpretation viable.
   transport::AdvertiseServiceOptions serviceOpts;
-  static_assert(!std::is_invocable_v<Options &, T &&>);
   ASSERT_TRUE(node.Advertise<T>("/reply", opts, serviceOpts));
   ASSERT_TRUE(node.Advertise<T>("/input", Convertible{}, serviceOpts));
   T rep;
@@ -1994,8 +1993,26 @@ TEST(NodeTest, ServiceCallbackConstraints)
   static_assert(canAdvertise<decltype(requestOnly)>);
   static_assert(canAdvertise<decltype(genericRequest)>);
   static_assert(canAdvertise<decltype(replyOnly)>);
-  static_assert(!std::is_invocable_v<decltype(genericReply) &, T &&>);
   static_assert(canAdvertise<decltype(genericReply)>);
+  auto genericReplyByValue = [value = data](auto) { return value > 0; };
+  auto forwardingReply = [value = data](auto &&_rep)
+  {
+    _rep.set_data(value);
+    return true;
+  };
+  auto mutableReply = [value = data](T &_rep) mutable
+  {
+    _rep.set_data(++value);
+    return true;
+  };
+  auto mutableConstReply = [value = data](const T &) mutable
+  {
+    return ++value > 0;
+  };
+  static_assert(!canAdvertise<decltype(genericReplyByValue)>);
+  static_assert(canAdvertise<decltype(forwardingReply)>);
+  static_assert(canAdvertise<decltype(mutableReply)>);
+  static_assert(!canAdvertise<decltype(mutableConstReply)>);
 
   auto invalidRequest = [](const T &) { return 1; };
   auto invalidResponse = [](const T &, bool) { return true; };

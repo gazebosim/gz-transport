@@ -113,13 +113,69 @@ namespace gz::transport
     using EnableCallbackAdapter = std::enable_if_t<
         !decltype(Overloads::Match(std::declval<F>()))::value, int>;
 
-    // A reply must be writable. Accepting an rvalue would also match
-    // bool(const T &) and bool(T), which cannot populate the caller's reply.
+    // Result of the overloads that compete with a callback.
+    struct FallbackTag {};
+
+    // Overloads that compete with a callback for a const message.
+    struct Fallback
+    {
+      template<typename V> FallbackTag operator()(const V &);
+      template<typename V> FallbackTag operator()(const V &) const;
+    };
+
+    // A callback together with the competing overloads.
+    template<typename Stored>
+    struct WithFallback : Stored, Fallback
+    {
+      using Stored::operator();
+      using Fallback::operator();
+    };
+
+    // True if operator() is neither a template nor overloaded.
+    template<typename Stored, typename = void>
+    constexpr bool kHasSingleCall = false;
+    template<typename Stored>
+    constexpr bool kHasSingleCall<Stored,
+        std::void_t<decltype(&Stored::operator())>> = true;
+
+    // True if the callback can't take a const T. The callback and the
+    // fallback are called together with a const T lvalue:
+    //   T &, auto &, auto &&  -> the fallback is chosen.
+    //   const T &, T          -> the callback is chosen.
+    //   const auto &, auto    -> the call is ambiguous.
+    // The body of a generic callback is never instantiated with a const T.
+    // No temporary is involved, so the result doesn't depend on MSVC
+    // binding temporaries to T &.
+    template<typename Stored, typename T>
+    constexpr bool RejectsConst()
+    {
+      if constexpr (std::is_final_v<Stored>)
+      {
+        // Can't derive from it. Asking directly is safe without templates.
+        return !kHasSingleCall<Stored> ||
+            !std::is_invocable_v<Stored &, const T &>;
+      }
+      else
+      {
+        using Probe = std::conditional_t<
+            std::is_invocable_v<const Stored &, T &>,
+            const WithFallback<Stored> &, WithFallback<Stored> &>;
+        if constexpr (std::is_invocable_v<Probe, const T &>)
+        {
+          return std::is_same_v<
+              std::invoke_result_t<Probe, const T &>, FallbackTag>;
+        }
+        return false;
+      }
+    }
+
+    // A reply must be writable: bool(const T &) and bool(T) can't populate
+    // the caller's reply.
     template<typename F, typename T>
     constexpr bool IsReplyCallback()
     {
       if constexpr (IsServiceCallback<F, bool, T &>())
-        return !std::is_invocable_v<std::decay_t<F> &, T &&>;
+        return RejectsConst<std::decay_t<F>, T>();
       return false;
     }
 

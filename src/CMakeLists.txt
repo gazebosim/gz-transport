@@ -5,12 +5,6 @@ gz_get_libsources_and_unittests(sources gtest_sources)
 # Create the library target.
 gz_create_core_library(SOURCES ${sources} CXX_STANDARD ${CMAKE_CXX_STANDARD})
 
-# Node.hh distinguishes writable replies from callbacks accepting temporaries.
-# MSVC's default C++17 mode lets a class rvalue bind to a non-const T &.
-target_compile_options(${PROJECT_LIBRARY_TARGET_NAME} PUBLIC
-  "$<$<COMPILE_LANG_AND_ID:CXX,MSVC>:/Zc:referenceBinding>"
-)
-
 # Link the libraries that we always need.
 target_link_libraries(${PROJECT_LIBRARY_TARGET_NAME}
   PUBLIC
