@@ -1972,6 +1972,23 @@ namespace
 TEST(NodeTest, ServiceCallbackConstraints)
 {
   using T = msgs::Int32;
+  auto constReply = [](const T &) { return true; };
+  auto replyByValue = [](T) { return true; };
+  auto genericConstReply = [](const auto &) { return true; };
+  auto requestOnly = [](const T &) {};
+  auto replyOnly = [](T &) { return true; };
+  auto genericRequest = [value = data](auto &&_req)
+  {
+    static_assert(std::is_lvalue_reference_v<decltype(_req)>);
+    EXPECT_EQ(value, _req.data());
+  };
+  static_assert(!canAdvertise<decltype(constReply)>);
+  static_assert(!canAdvertise<decltype(replyByValue)>);
+  static_assert(!canAdvertise<decltype(genericConstReply)>);
+  static_assert(canAdvertise<decltype(requestOnly)>);
+  static_assert(canAdvertise<decltype(genericRequest)>);
+  static_assert(canAdvertise<decltype(replyOnly)>);
+
   auto invalidRequest = [](const T &) { return 1; };
   auto invalidResponse = [](const T &, bool) { return true; };
   auto moveOnly = [p = std::make_unique<int>()](const T &) { ++*p; };
@@ -1982,8 +1999,8 @@ TEST(NodeTest, ServiceCallbackConstraints)
   struct CopyOnly
   {
     CopyOnly() = default;
+    // Suppress the implicit move constructor so rvalues use the copy.
     CopyOnly(const CopyOnly &) = default;
-    CopyOnly(CopyOnly &&) = delete;
     void operator()(const T &_rep, bool _result) const
     {
       response(_rep, _result);
@@ -1991,8 +2008,18 @@ TEST(NodeTest, ServiceCallbackConstraints)
   };
   static_assert(canRequest<CopyOnly &>);
   static_assert(canRequest<const CopyOnly &>);
-  static_assert(!canRequest<CopyOnly>);
+  static_assert(canRequest<CopyOnly>);
   static_assert(!canRequest<volatile CopyOnly &>);
+
+  struct DeletedMove : CopyOnly
+  {
+    DeletedMove() = default;
+    DeletedMove(const DeletedMove &) = default;
+    DeletedMove(DeletedMove &&) = delete;
+  };
+  static_assert(!canRequest<DeletedMove &>);
+  static_assert(!canRequest<const DeletedMove &>);
+  static_assert(!canRequest<DeletedMove>);
 
   reset();
   transport::Node node;
@@ -2002,6 +2029,8 @@ TEST(NodeTest, ServiceCallbackConstraints)
   req.set_data(data);
   const CopyOnly callback;
   EXPECT_TRUE((node.Request<T, T>(g_topic, req, callback)));
+  EXPECT_TRUE((node.Request<T, T>(g_topic, req, CopyOnly{})));
+  EXPECT_EQ(2, counter.load());
   EXPECT_TRUE(responseExecuted);
   reset();
 }
@@ -2070,38 +2099,18 @@ TEST(NodeTest, SingleMessageServiceDirection)
 }
 
 //////////////////////////////////////////////////
-TEST(NodeTest, ReplyCallbackConversions)
+TEST(NodeTest, ResponseFunctionConversions)
 {
   using T = msgs::Int32;
-  int calls = 0;
-  int replies = 0;
+  reset();
   transport::Node node;
-  ASSERT_TRUE(node.Advertise<T>("/const",
-      [&calls](const T &)
-      {
-        ++calls;
-        return true;
-      }));
-  ASSERT_TRUE(node.Advertise<T>("/value",
-      [&calls](T _copy)
-      {
-        ++calls;
-        _copy.set_data(data);
-        return true;
-      }));
-  const std::function<void(const T &, bool)> callback =
-      [&replies](const T &_rep, bool _result)
-      {
-        EXPECT_TRUE(_result);
-        // A write to a copy leaves the actual reply unchanged.
-        EXPECT_EQ(0, _rep.data());
-        ++replies;
-      };
-  EXPECT_TRUE(node.Request<T>("/const", callback));
-  EXPECT_TRUE(node.Request<T>("/value",
+  ASSERT_TRUE(node.Advertise(g_topic, srvWithoutInput));
+  const std::function<void(const T &, bool)> callback = response;
+  EXPECT_TRUE(node.Request<T>(g_topic, callback));
+  EXPECT_TRUE(node.Request<T>(g_topic,
       std::function<void(const T &, bool)>(callback)));
-  EXPECT_EQ(2, calls);
-  EXPECT_EQ(2, replies);
+  EXPECT_EQ(2, counter.load());
+  reset();
 }
 
 //////////////////////////////////////////////////

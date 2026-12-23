@@ -420,7 +420,7 @@ namespace gz::transport
     const AdvertiseServiceOptions &_options)
   {
     using Callback = std::conditional_t<
-        detail::IsServiceCallback<F, bool, MessageT &>(),
+        detail::IsReplyCallback<F, MessageT>(),
         std::function<bool(MessageT &)>, std::function<void(const MessageT &)>>;
     Callback cb(std::forward<F>(_callback));
     return this->Advertise(_topic, cb, _options);
