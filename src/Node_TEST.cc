@@ -17,6 +17,7 @@
 #include <google/protobuf/text_format.h>
 #include "gtest/gtest.h"
 
+#include <gz/msgs/boolean.pb.h>
 #include <gz/msgs/int32.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
 #include <gz/msgs/vector3d.pb.h>
@@ -30,6 +31,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 #include "gz/transport/MessageInfo.hh"
 #include "gz/transport/Node.hh"
@@ -537,6 +540,50 @@ TEST(NodePubTest, BoolOperatorTest)
       node2.Advertise<msgs::Vector3d>(g_topic);
   EXPECT_TRUE(pub);
   EXPECT_TRUE(pub2_const);
+}
+
+//////////////////////////////////////////////////
+TEST(NodePubTest, CallablePublisherOptions)
+{
+  using T = msgs::Int32;
+  using Publisher = transport::Node::Publisher;
+  struct Options : transport::AdvertiseMessageOptions
+  {
+    bool operator()(T &_rep) const { return srvWithoutInput(_rep); }
+  };
+  struct Convertible
+  {
+    operator transport::AdvertiseMessageOptions() const { return {}; }
+    void operator()(const T &_req) const { srvWithoutOutput(_req); }
+  };
+
+  reset();
+  transport::Node node;
+  Options opts;
+  const Options constOpts;
+  auto pub = node.Advertise<T>(g_topic, opts);
+  static_assert(std::is_same_v<decltype(pub), Publisher>);
+  static_assert(std::is_same_v<decltype(node.Advertise<T>(g_topic, constOpts)),
+      Publisher>);
+  static_assert(std::is_same_v<decltype(node.Advertise<T>(g_topic, Options{})),
+      Publisher>);
+  static_assert(std::is_same_v<decltype(node.Advertise<T>(
+      g_topic, Convertible{})), Publisher>);
+  ASSERT_TRUE(pub);
+  EXPECT_TRUE(pub.Publish(T{}));
+
+  // Explicit service options make only the callback interpretation viable.
+  transport::AdvertiseServiceOptions serviceOpts;
+  ASSERT_TRUE(node.Advertise<T>("/reply", opts, serviceOpts));
+  ASSERT_TRUE(node.Advertise<T>("/input", Convertible{}, serviceOpts));
+  T rep;
+  bool result = false;
+  ASSERT_TRUE(node.Request("/reply", 1000u, rep, result));
+  ASSERT_TRUE(result);
+  EXPECT_EQ(data, rep.data());
+  EXPECT_TRUE(node.Request("/input", rep));
+  EXPECT_EQ(1, counter.load());
+  reset();
 }
 
 //////////////////////////////////////////////////
@@ -1462,6 +1509,13 @@ TEST(NodeTest, ClassMemberCallbackServiceWithoutInput)
 }
 
 //////////////////////////////////////////////////
+TEST(NodeTest, ClassMemberCallbackServiceWithoutOutput)
+{
+  MyTestClass client;
+  client.TestServiceCallWithoutOutput();
+}
+
+//////////////////////////////////////////////////
 /// \brief Make an asynchronous service call, and then, advertise the service.
 TEST(NodeTest, ClassMemberRequestServiceBeforeAdvertise)
 {
@@ -1729,6 +1783,359 @@ TEST(NodeTest, ServiceCallWithoutOutputAsyncLambda)
 
   EXPECT_TRUE(node.Request(g_topic, req));
   EXPECT_TRUE(executed);
+}
+
+//////////////////////////////////////////////////
+/// \brief Exercise the explicit Request call from gz-sim in PR #828.
+class ServiceCallbackTest : public ::testing::Test
+{
+  protected: bool called = false;
+  protected: transport::Node node;
+};
+
+TEST_F(ServiceCallbackTest, NonCapturingRequest)
+{
+  const std::string worldName = "test";
+  msgs::StringMsg req;
+  ASSERT_TRUE((this->node.Advertise<msgs::StringMsg, msgs::Boolean>(
+      "/world/" + worldName + "/level/set_performer",
+      [this](const msgs::StringMsg &, msgs::Boolean &_rep)
+      {
+        this->called = true;
+        _rep.set_data(true);
+        return true;
+      })));
+
+  EXPECT_TRUE((this->node.Request<msgs::StringMsg, msgs::Boolean>(
+      "/world/" + worldName + "/level/set_performer", req,
+      [](const msgs::Boolean &, const bool) {})));
+  EXPECT_TRUE(this->called);
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, AsyncResponseCallbackSelection)
+{
+  using T = msgs::Int32;
+  using Pointer = void (*)(const T &, bool);
+  using Function = std::function<void(const T &, bool)>;
+  struct Adapter
+  {
+    operator Pointer() const { return response; }
+    void operator()(const T &, bool) const { ADD_FAILURE(); }
+  };
+  struct Derived : Function
+  {
+    using Function::Function;
+    void operator()(const T &, bool) const { ADD_FAILURE(); }
+  };
+
+  reset();
+  transport::Node node;
+  ASSERT_TRUE(node.Advertise(g_topic, srvEcho));
+  ASSERT_TRUE(node.Advertise("/no_input", srvWithoutInput));
+  T req;
+  req.set_data(data);
+  auto check = [&](auto &_callback)
+  {
+    counter = 0;
+    EXPECT_TRUE((node.Request<T, T>(g_topic, req, _callback)));
+    EXPECT_EQ(1, counter.load());
+    EXPECT_TRUE(node.Request<T>("/no_input", _callback));
+    EXPECT_EQ(2, counter.load());
+  };
+
+  Pointer pointer = response;
+  Function named = response;
+  Adapter adapter;
+  Derived derived(response);
+  auto nonCapturing = [](const T &_rep, bool _ok) { response(_rep, _ok); };
+  auto capturing = [pointer](const T &_rep, bool _ok) { pointer(_rep, _ok); };
+  check(pointer);
+  check(named);
+  check(adapter);
+  check(derived);
+  check(nonCapturing);
+  check(capturing);
+  reset();
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, DirectServiceCallbacks)
+{
+  msgs::Int32 req;
+  req.set_data(data);
+  int replies = 0;
+  transport::Node node;
+  ASSERT_TRUE((node.Advertise<msgs::Int32, msgs::Int32>(g_topic,
+      [](const msgs::Int32 &_req, msgs::Int32 &_rep)
+      {
+        _rep.set_data(_req.data());
+        return true;
+      })));
+  EXPECT_TRUE((node.Request<msgs::Int32, msgs::Int32>(g_topic, req,
+      [&replies](const msgs::Int32 &_rep, bool _result)
+      {
+        EXPECT_TRUE(_result);
+        EXPECT_EQ(data, _rep.data());
+        ++replies;
+      })));
+
+  auto callback = [](const auto &_req, auto &_rep)
+  {
+    _rep.set_data(_req.data() + 1);
+    return true;
+  };
+  ASSERT_TRUE((node.Advertise<msgs::Int32, msgs::Int32>(
+      "/increment", callback)));
+  EXPECT_TRUE((node.Request<msgs::Int32, msgs::Int32>("/increment", req,
+      std::function<void(const msgs::Int32 &, bool)>(
+          [&replies](const msgs::Int32 &_rep, bool _result)
+          {
+            EXPECT_TRUE(_result);
+            EXPECT_EQ(data + 1, _rep.data());
+            ++replies;
+          }))));
+  EXPECT_EQ(2, replies);
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, DirectServiceCallbacksWithoutInput)
+{
+  int replies = 0;
+  transport::Node node;
+  ASSERT_TRUE(node.Advertise<msgs::Int32>(g_topic,
+      [](msgs::Int32 &_rep)
+      {
+        _rep.set_data(data);
+        return true;
+      }));
+  ASSERT_TRUE(node.Advertise<msgs::Int32>("/captured",
+      [value = data](auto &_rep)
+      {
+        _rep.set_data(value);
+        return true;
+      }));
+  for (const auto &topic : {g_topic, std::string("/captured")})
+  {
+    EXPECT_TRUE(node.Request<msgs::Int32>(topic,
+        [&replies](const msgs::Int32 &_rep, bool _result)
+        {
+          EXPECT_TRUE(_result);
+          EXPECT_EQ(data, _rep.data());
+          ++replies;
+        }));
+  }
+  EXPECT_EQ(2, replies);
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, DirectServiceCallbacksWithoutOutput)
+{
+  reset();
+  msgs::Int32 req;
+  req.set_data(data);
+  int received = 0;
+  transport::Node node;
+  ASSERT_TRUE(node.Advertise<msgs::Int32>(g_topic,
+      [](const msgs::Int32 &_req) { srvWithoutOutput(_req); }));
+  ASSERT_TRUE(node.Advertise<msgs::Int32>("/captured",
+      [&received](const msgs::Int32 &_req) { received = _req.data(); }));
+  EXPECT_TRUE(node.Request(g_topic, req));
+  EXPECT_EQ(1, counter.load());
+  EXPECT_TRUE(node.Request("/captured", req));
+  EXPECT_EQ(data, received);
+  reset();
+}
+
+//////////////////////////////////////////////////
+namespace
+{
+  // Probe overload participation without instantiating the function body.
+  template<typename F, typename = void>
+  constexpr bool canAdvertise = false;
+
+  template<typename F>
+  constexpr bool canAdvertise<F, std::void_t<decltype(
+      std::declval<transport::Node &>().Advertise<msgs::Int32>(
+          "", std::declval<F>()))>> = true;
+
+  template<typename F, typename = void>
+  constexpr bool canRequest = false;
+
+  template<typename F>
+  constexpr bool canRequest<F, std::void_t<decltype(
+      std::declval<transport::Node &>().Request<msgs::Int32, msgs::Int32>(
+          "", msgs::Int32{}, std::declval<F>()))>> = true;
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, ServiceCallbackConstraints)
+{
+  using T = msgs::Int32;
+  auto constReply = [](const T &) { return true; };
+  auto replyByValue = [](T) { return true; };
+  auto genericConstReply = [](const auto &) { return true; };
+  auto requestOnly = [](const T &) {};
+  auto replyOnly = [](T &) { return true; };
+  auto genericReply = [value = data](auto &_rep)
+  {
+    _rep.set_data(value);
+    return true;
+  };
+  auto genericRequest = [value = data](auto &&_req)
+  {
+    static_assert(std::is_lvalue_reference_v<decltype(_req)>);
+    EXPECT_EQ(value, _req.data());
+  };
+  static_assert(!canAdvertise<decltype(constReply)>);
+  static_assert(!canAdvertise<decltype(replyByValue)>);
+  static_assert(!canAdvertise<decltype(genericConstReply)>);
+  static_assert(canAdvertise<decltype(requestOnly)>);
+  static_assert(canAdvertise<decltype(genericRequest)>);
+  static_assert(canAdvertise<decltype(replyOnly)>);
+  static_assert(canAdvertise<decltype(genericReply)>);
+  auto genericReplyByValue = [value = data](auto) { return value > 0; };
+  auto forwardingReply = [value = data](auto &&_rep)
+  {
+    _rep.set_data(value);
+    return true;
+  };
+  auto mutableReply = [value = data](T &_rep) mutable
+  {
+    _rep.set_data(++value);
+    return true;
+  };
+  auto mutableConstReply = [value = data](const T &) mutable
+  {
+    return ++value > 0;
+  };
+  static_assert(!canAdvertise<decltype(genericReplyByValue)>);
+  static_assert(canAdvertise<decltype(forwardingReply)>);
+  static_assert(canAdvertise<decltype(mutableReply)>);
+  static_assert(!canAdvertise<decltype(mutableConstReply)>);
+
+  auto invalidRequest = [](const T &) { return 1; };
+  auto invalidResponse = [](const T &, bool) { return true; };
+  auto moveOnly = [p = std::make_unique<int>()](const T &) { ++*p; };
+  static_assert(!canAdvertise<decltype(invalidRequest)>);
+  static_assert(!canRequest<decltype(invalidResponse)>);
+  static_assert(!canAdvertise<decltype(moveOnly)>);
+
+  struct CopyOnly
+  {
+    CopyOnly() = default;
+    // Suppress the implicit move constructor so rvalues use the copy.
+    CopyOnly(const CopyOnly &) = default;
+    void operator()(const T &_rep, bool _result) const
+    {
+      response(_rep, _result);
+    }
+  };
+  static_assert(canRequest<CopyOnly &>);
+  static_assert(canRequest<const CopyOnly &>);
+  static_assert(canRequest<CopyOnly>);
+  static_assert(!canRequest<volatile CopyOnly &>);
+
+  struct DeletedMove : CopyOnly
+  {
+    DeletedMove() = default;
+    DeletedMove(const DeletedMove &) = default;
+    DeletedMove(DeletedMove &&) = delete;
+  };
+  static_assert(!canRequest<DeletedMove &>);
+  static_assert(!canRequest<const DeletedMove &>);
+  static_assert(!canRequest<DeletedMove>);
+
+  reset();
+  transport::Node node;
+  auto service = &srvEcho;
+  ASSERT_TRUE((node.Advertise<T, T>(g_topic, service)));
+  T req;
+  req.set_data(data);
+  const CopyOnly callback;
+  EXPECT_TRUE((node.Request<T, T>(g_topic, req, callback)));
+  EXPECT_TRUE((node.Request<T, T>(g_topic, req, CopyOnly{})));
+  EXPECT_EQ(2, counter.load());
+  EXPECT_TRUE(responseExecuted);
+  reset();
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, SingleMessageServiceDirection)
+{
+  using T = msgs::Int32;
+  using Input = void (*)(const T &);
+  using Output = bool (*)(T &);
+  using InputFunction = std::function<void(const T &)>;
+  struct Adapter
+  {
+    operator Input() const { return srvWithoutOutput; }
+    bool operator()(T &) const { return false; }
+  };
+  struct CopyOnlyAdapter : Adapter
+  {
+    CopyOnlyAdapter() = default;
+    CopyOnlyAdapter(const CopyOnlyAdapter &) = default;
+    CopyOnlyAdapter(CopyOnlyAdapter &&) = delete;
+  };
+  struct Derived : InputFunction
+  {
+    using InputFunction::InputFunction;
+    using InputFunction::operator();
+    bool operator()(T &) const { return false; }
+  };
+  struct Reverse
+  {
+    operator Output() const { return srvWithoutInput; }
+    void operator()(const T &) const { ADD_FAILURE(); }
+  };
+  struct Mixed
+  {
+    int operator()(T &) const { return 1; }
+    void operator()(const T &_req) const { srvWithoutOutput(_req); }
+  };
+
+  reset();
+  transport::Node node;
+  Adapter adapter;
+  Derived derived(srvWithoutOutput);
+  Input input = srvWithoutOutput;
+  ASSERT_TRUE(node.Advertise<T>("/adapter", adapter));
+  ASSERT_TRUE(node.Advertise<T>("/derived", derived));
+  ASSERT_TRUE(node.Advertise<T>("/copy", CopyOnlyAdapter{}));
+  ASSERT_TRUE(node.Advertise<T>("/mixed", Mixed{}));
+  ASSERT_TRUE(node.Advertise<T>("/pointer", input));
+  T req;
+  req.set_data(data);
+  for (auto topic : {"/adapter", "/derived", "/copy", "/mixed", "/pointer"})
+  {
+    counter = 0;
+    EXPECT_TRUE(node.Request(topic, req));
+    EXPECT_EQ(1, counter.load()) << topic;
+  }
+
+  ASSERT_TRUE(node.Advertise<T>("/reverse", Reverse{}));
+  T rep;
+  bool result = false;
+  ASSERT_TRUE(node.Request("/reverse", 1000u, rep, result));
+  EXPECT_TRUE(result);
+  EXPECT_EQ(data, rep.data());
+  reset();
+}
+
+//////////////////////////////////////////////////
+TEST(NodeTest, ResponseFunctionConversions)
+{
+  using T = msgs::Int32;
+  reset();
+  transport::Node node;
+  ASSERT_TRUE(node.Advertise(g_topic, srvWithoutInput));
+  const std::function<void(const T &, bool)> callback = response;
+  EXPECT_TRUE(node.Request<T>(g_topic, callback));
+  EXPECT_TRUE(node.Request<T>(g_topic,
+      std::function<void(const T &, bool)>(callback)));
+  EXPECT_EQ(2, counter.load());
+  reset();
 }
 
 //////////////////////////////////////////////////
