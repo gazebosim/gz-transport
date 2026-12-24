@@ -350,6 +350,19 @@ namespace gz::transport
   }
 
   //////////////////////////////////////////////////
+  template<typename RequestT, typename ReplyT, typename F,
+      detail::EnableServiceCallback<F, bool, const RequestT &, ReplyT &>>
+  bool Node::Advertise(
+    const std::string &_topic,
+    F &&_callback,
+    const AdvertiseServiceOptions &_options)
+  {
+    std::function<bool(const RequestT &, ReplyT &)> cb(
+        std::forward<F>(_callback));
+    return this->Advertise(_topic, std::move(cb), _options);
+  }
+
+  //////////////////////////////////////////////////
   template<typename ReplyT>
   bool Node::Advertise(
     const std::string &_topic,
@@ -380,6 +393,32 @@ namespace gz::transport
     };
 
     return this->Advertise(_topic, f, _options);
+  }
+
+  //////////////////////////////////////////////////
+  template<typename MessageT, typename F,
+      detail::EnableCallbackAdapter<F, detail::TwoArgumentAdvertise<MessageT>>,
+      std::enable_if_t<detail::IsSingleMessageCallback<F, MessageT>(), int>>
+  bool Node::Advertise(const std::string &_topic, F &&_callback)
+  {
+    return this->Advertise<MessageT>(_topic, std::forward<F>(_callback),
+        AdvertiseServiceOptions());
+  }
+
+  //////////////////////////////////////////////////
+  template<typename MessageT, typename F,
+      detail::EnableCallbackAdapter<F, detail::SingleMessageCallback<MessageT>>,
+      std::enable_if_t<detail::IsSingleMessageCallback<F, MessageT>(), int>>
+  bool Node::Advertise(
+    const std::string &_topic,
+    F &&_callback,
+    const AdvertiseServiceOptions &_options)
+  {
+    using Callback = std::conditional_t<
+        detail::IsReplyCallback<F, MessageT>(),
+        std::function<bool(MessageT &)>, std::function<void(const MessageT &)>>;
+    Callback cb(std::forward<F>(_callback));
+    return this->Advertise(_topic, cb, _options);
   }
 
   //////////////////////////////////////////////////
@@ -548,6 +587,20 @@ namespace gz::transport
   }
 
   //////////////////////////////////////////////////
+  template<typename RequestT, typename ReplyT, typename F,
+      detail::EnableCallbackAdapter<F, detail::ResponseCallback<ReplyT>>,
+      detail::EnableServiceCallback<F, void, const ReplyT &, bool>>
+  bool Node::Request(
+    const std::string &_topic,
+    const RequestT &_request,
+    F &&_callback)
+  {
+    std::function<void(const ReplyT &, bool)> cb(
+        std::forward<F>(_callback));
+    return this->Request(_topic, _request, cb);
+  }
+
+  //////////////////////////////////////////////////
   template<typename ReplyT>
   bool Node::Request(
     const std::string &_topic,
@@ -555,6 +608,19 @@ namespace gz::transport
   {
     msgs::Empty req;
     return this->Request(_topic, req, _cb);
+  }
+
+  //////////////////////////////////////////////////
+  template<typename ReplyT, typename F,
+      detail::EnableCallbackAdapter<F, detail::ResponseCallback<ReplyT>>,
+      detail::EnableServiceCallback<F, void, const ReplyT &, bool>>
+  bool Node::Request(
+    const std::string &_topic,
+    F &&_callback)
+  {
+    std::function<void(const ReplyT &, bool)> cb(
+        std::forward<F>(_callback));
+    return this->Request(_topic, cb);
   }
 
   //////////////////////////////////////////////////
