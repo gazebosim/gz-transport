@@ -509,13 +509,21 @@ struct StampFields
 /// \brief Find a singular field by name and C++ type. A message field must
 /// also have the given type name. Names are compared rather than
 /// descriptors because dynamically loaded types live in their own pool.
+/// \param[in] _type Message descriptor to search.
+/// \param[in] _name Field name to look up.
+/// \param[in] _cppType Expected protobuf C++ field type.
+/// \param[in] _messageType Expected full message type name when `_cppType`
+/// is CPPTYPE_MESSAGE, or nullptr to skip the message type check.
+/// \return Matching field descriptor, or nullptr if none matches.
 const FieldDescriptor *singularField(const Descriptor *_type,
     const char *_name, FieldDescriptor::CppType _cppType,
     const char *_messageType = nullptr)
 {
   const auto *field = _type->FindFieldByName(_name);
   if (!field || field->is_repeated() || field->cpp_type() != _cppType ||
-      (_messageType && field->message_type()->full_name() != _messageType))
+      (_messageType &&
+       (!field->message_type() ||
+        field->message_type()->full_name() != _messageType)))
   {
     return nullptr;
   }
@@ -523,6 +531,9 @@ const FieldDescriptor *singularField(const Descriptor *_type,
 }
 
 /// \brief Resolve a gz.msgs.Header header with a gz.msgs.Time stamp.
+/// \param[in] _type Message descriptor to inspect.
+/// \return Reflection handles for header.stamp, or std::nullopt if `_type`
+/// has no matching header.stamp field.
 std::optional<StampFields> stampFields(const Descriptor *_type)
 {
   const auto *header = singularField(_type, "header",
@@ -545,6 +556,10 @@ std::optional<StampFields> stampFields(const Descriptor *_type)
 
 /// \brief Read a present header.stamp in nanoseconds. A present zero stamp
 /// is valid, for example at the start of a simulation.
+/// \param[in] _msg Message to read header.stamp from.
+/// \param[in] _fields Reflection handles for `_msg`.
+/// \return Stamp time in nanoseconds, or std::nullopt if the stamp is
+/// missing, invalid, or out of int64_t nanosecond range.
 std::optional<int64_t> headerTime(const ProtoMsg &_msg,
                                   const StampFields &_fields)
 {
@@ -625,12 +640,20 @@ void printFrequencyReport(const FrequencySamples &_samples, bool _useHeader,
 std::function<void(const ProtoMsg &)> topicFrequencyCallback(
     bool _useHeader, std::ostream &_out, std::ostream &_err)
 {
+  enum Warning : uint32_t
+  {
+    kNoField = 1u << 0,
+    kInvalid = 1u << 1,
+    kRepeated = 1u << 2,
+    kDecreasing = 1u << 3,
+  };
+
   struct Window
   {
     std::mutex mutex;
     FrequencySamples samples;
     size_t count{0};
-    bool warned{false};
+    uint32_t warned{0};
   };
 
   auto window = std::make_shared<Window>();
@@ -641,29 +664,51 @@ std::function<void(const ProtoMsg &)> topicFrequencyCallback(
     auto &count = window->count;
     if (_useHeader)
     {
+      const auto shouldWarn = [&window](Warning _flag)
+      {
+        if (window->warned & _flag)
+          return false;
+        window->warned |= _flag;
+        return true;
+      };
       const auto fields = stampFields(_msg.GetDescriptor());
       const auto stamp = fields ? headerTime(_msg, *fields) : std::nullopt;
-      if (!stamp || (count > 0 && *stamp <= samples[count - 1]))
+      if (!stamp)
       {
-        // Warn once, and never fall back to arrival time.
-        if (!window->warned)
+        // Warn once per issue, and never fall back to arrival time.
+        if (!fields)
         {
-          window->warned = true;
-          if (!fields)
+          if (shouldWarn(kNoField))
           {
             _err << _msg.GetTypeName() << " has no header.stamp field. "
                  << "Use --time-source arrival for this topic.\n";
           }
-          else
-          {
-            _err << (stamp ? "Non-increasing" : "Missing or invalid")
-                 << " header.stamp on " << _msg.GetTypeName()
-                 << ". Restarting frequency window.\n";
-          }
+        }
+        else if (shouldWarn(kInvalid))
+        {
+          _err << "Missing or invalid header.stamp on "
+               << _msg.GetTypeName() << ". Restarting frequency window.\n";
         }
         count = 0;
-        if (!stamp)
-          return;
+        return;
+      }
+      if (count > 0 && *stamp == samples[count - 1])
+      {
+        if (shouldWarn(kRepeated))
+        {
+          _err << "Repeated header.stamp on " << _msg.GetTypeName()
+               << ". Skipping duplicate stamps.\n";
+        }
+        return;
+      }
+      if (count > 0 && *stamp < samples[count - 1])
+      {
+        if (shouldWarn(kDecreasing))
+        {
+          _err << "Decreasing header.stamp on " << _msg.GetTypeName()
+               << ". Restarting frequency window.\n";
+        }
+        count = 0;
       }
       samples[count++] = *stamp;
       if (count < samples.size())

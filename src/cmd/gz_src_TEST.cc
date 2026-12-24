@@ -576,6 +576,9 @@ TEST(gzTest, cmdTopicEchoOutputFormats)
 namespace
 {
 /// \brief An Int32 message with header.stamp set.
+/// \param[in] _sec Stamp seconds.
+/// \param[in] _nsec Stamp nanoseconds.
+/// \return Message with header.stamp populated.
 msgs::Int32 stamped(int64_t _sec, int32_t _nsec)
 {
   msgs::Int32 msg;
@@ -807,8 +810,8 @@ TEST(gzTest, TopicFrequencyDynamicMessage)
 //////////////////////////////////////////////////
 TEST(gzTest, TopicFrequencyRestart)
 {
-  // A repeated stamp and a rewind both start a new window.
-  for (int32_t restart : {90000000, 0})
+  // Backwards time jumps start a new window from the new stamp.
+  for (int32_t restart : {80000000, 0})
   {
     SCOPED_TRACE(restart);
     std::ostringstream out, err;
@@ -821,7 +824,7 @@ TEST(gzTest, TopicFrequencyRestart)
       receive(stamped(0, restart + i * 20000000));
     }
     EXPECT_NE(std::string::npos, out.str().find("average rate: 50\n"));
-    const std::string warning = "Non-increasing header.stamp on "
+    const std::string warning = "Decreasing header.stamp on "
         "gz.msgs.Int32. Restarting frequency window.\n";
     EXPECT_EQ(warning, err.str());
 
@@ -834,6 +837,166 @@ TEST(gzTest, TopicFrequencyRestart)
     }
     EXPECT_NE(std::string::npos, out.str().find("average rate: 40\n"));
     EXPECT_EQ(warning, err.str());
+  }
+
+  // A rewind followed by a duplicate of the new start stamp keeps the window.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    receive(stamped(0, 0));
+    receive(stamped(0, 20000000));
+    receive(stamped(0, 10000000));
+    receive(stamped(0, 10000000));
+    for (int i = 1; i <= 10; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(0, 10000000 + i * 10000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find(
+        "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+    EXPECT_EQ("Decreasing header.stamp on gz.msgs.Int32. "
+              "Restarting frequency window.\n"
+              "Repeated header.stamp on gz.msgs.Int32. "
+              "Skipping duplicate stamps.\n", err.str());
+  }
+}
+
+//////////////////////////////////////////////////
+TEST(gzTest, TopicFrequencyRepeatedStamp)
+{
+  const std::string warning = "Repeated header.stamp on "
+      "gz.msgs.Int32. Skipping duplicate stamps.\n";
+
+  // A duplicate mid-window is skipped while keeping earlier intervals.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    receive(stamped(0, 0));
+    receive(stamped(0, 10000000));
+    receive(stamped(0, 10000000));
+    EXPECT_EQ(warning, err.str());
+    for (int i = 2; i <= 10; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(0, i * 10000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find(
+        "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+
+    // A duplicate right after a report is also skipped without a new warning.
+    out.str("");
+    receive(stamped(0, 100000000));
+    for (int i = 11; i <= 20; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(0, i * 10000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find(
+        "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+    EXPECT_EQ(warning, err.str());
+  }
+
+  // Every stamp arriving twice still produces ten positive intervals per
+  // report, including across report boundaries.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    for (int report = 0; report < 2; ++report)
+    {
+      out.str("");
+      const int start = report == 0 ? 0 : 11;
+      const int end = report == 0 ? 10 : 20;
+      for (int i = start; i <= end; ++i)
+      {
+        EXPECT_TRUE(out.str().empty());
+        receive(stamped(0, i * 10000000));
+        if (i == end)
+        {
+          EXPECT_NE(std::string::npos, out.str().find(
+              "average rate: 100\n"
+              "min: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+          out.str("");
+        }
+        receive(stamped(0, i * 10000000));
+        EXPECT_TRUE(out.str().empty());
+      }
+    }
+    EXPECT_EQ(warning, err.str());
+  }
+
+  // A constant stamp warns once and never reports.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    for (int i = 0; i < 15; ++i)
+      receive(stamped(0, 0));
+    EXPECT_TRUE(out.str().empty());
+    EXPECT_EQ(warning, err.str());
+  }
+
+  // Equivalent encodings of the same negative stamp count as a duplicate.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    receive(stamped(-1, 950000000));
+    receive(stamped(0, -50000000));
+    for (int i = -4; i <= 5; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      msgs::Int32 msg;
+      msgs::Set(msg.mutable_header()->mutable_stamp(),
+                std::chrono::milliseconds(i * 10));
+      receive(msg);
+    }
+    EXPECT_NE(std::string::npos, out.str().find(
+        "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+    EXPECT_EQ(warning, err.str());
+  }
+
+  // After a rejected message clears the window, the same stamp as before the
+  // error starts the new window instead of being skipped against stale state.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    receive(stamped(0, 0));
+    receive(stamped(0, 10000000));
+    receive(msgs::Int32());
+    for (int i = 1; i <= 11; ++i)
+    {
+      EXPECT_TRUE(out.str().empty());
+      receive(stamped(0, i * 10000000));
+    }
+    EXPECT_NE(std::string::npos, out.str().find(
+        "average rate: 100\nmin: 0.01s max: 0.01s std dev: 0s window: 10\n"));
+    EXPECT_EQ("Missing or invalid header.stamp on gz.msgs.Int32. "
+              "Restarting frequency window.\n", err.str());
+  }
+
+  // Distinct issues each warn once so skipping duplicates does not hide a
+  // later window restart or incompatible message type.
+  {
+    std::ostringstream out, err;
+    auto receive = transport::topicFrequencyCallback(true, out, err);
+    receive(stamped(0, 0));
+    receive(stamped(0, 0));
+    receive(stamped(0, 0));
+    receive(stamped(0, 20000000));
+    receive(stamped(0, 10000000));
+    receive(stamped(0, 5000000));
+    receive(msgs::Int32());
+    receive(msgs::Int32());
+    receive(msgs::Empty());
+    receive(msgs::Empty());
+    EXPECT_TRUE(out.str().empty());
+    EXPECT_EQ(
+        warning +
+        "Decreasing header.stamp on gz.msgs.Int32. "
+        "Restarting frequency window.\n"
+        "Missing or invalid header.stamp on gz.msgs.Int32. "
+        "Restarting frequency window.\n"
+        "gz.msgs.Empty has no header.stamp field. "
+        "Use --time-source arrival for this topic.\n",
+        err.str());
   }
 }
 
