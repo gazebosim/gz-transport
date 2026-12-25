@@ -52,6 +52,13 @@
 #include "gz/transport/Node.hh"
 #include "gz/transport/WaitHelpers.hh"
 
+// On Windows, the gz-transport headers include windows.h, which defines
+// GetMessage as GetMessageA or GetMessageW. Remove the macro, as it also
+// replaces the name of google::protobuf::Reflection::GetMessage().
+#ifdef GetMessage
+  #undef GetMessage
+#endif
+
 namespace gz::transport
 {
 namespace
