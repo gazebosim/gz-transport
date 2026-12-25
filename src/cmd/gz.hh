@@ -106,9 +106,21 @@ extern "C" {
 /// \param[in] _count Number of messages to echo and then stop. A value <= 0
 /// indicates no limit. The _duration parameter overrides the _count
 /// parameter.
-/// \param[in] _outputFormat Message output format.
-extern "C" void cmdTopicEcho(const char *_topic, const double _duration,
-                             int _count, MsgOutputFormat _outputFormat);
+/// \param[in] _outputFormat Message output format. Ignored when _field is
+/// given.
+/// \param[in] _field Dot-separated path of the only field to print, e.g.
+/// "width" or "position.x". It must end in a singular numeric, boolean, enum
+/// or string field, and each field before the last one must be a singular
+/// message. One line is printed per message: the value of the field, or
+/// "<unset>" when the field, or a message containing it, tracks presence and
+/// is not set. If the path is not valid for the type of a message, nothing is
+/// printed for it, but it still counts towards _count. Each different error is
+/// printed once to stderr. Null prints the entire message.
+/// \return Non-zero if _field is empty, or not valid for some message received.
+/// Zero otherwise: other errors are only printed.
+extern "C" int cmdTopicEcho(const char *_topic, const double _duration,
+                            int _count, MsgOutputFormat _outputFormat,
+                            const char *_field = nullptr);
 
 /// \brief External hook to execute 'gz topic -f' from the command line.
 /// \param[in] _topic Topic name.

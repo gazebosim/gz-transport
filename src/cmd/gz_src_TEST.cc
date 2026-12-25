@@ -17,16 +17,31 @@
 
 #include <google/protobuf/text_format.h>
 #include "gtest/gtest.h"
+#include <gz/msgs/any.pb.h>
+#include <gz/msgs/boolean.pb.h>
+#include <gz/msgs/discovery.pb.h>
+#include <gz/msgs/double.pb.h>
+#include <gz/msgs/duration.pb.h>
+#include <gz/msgs/float.pb.h>
+#include <gz/msgs/image.pb.h>
 #include <gz/msgs/int32.pb.h>
+#include <gz/msgs/param.pb.h>
+#include <gz/msgs/pose.pb.h>
 #include <gz/msgs/stringmsg.pb.h>
 
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <future>
+#include <limits>
 #include <string>
 #include <iostream>
 #include <sstream>
+#include <vector>
 
 #include "gz.hh"
 #include "gz/transport/Node.hh"
+#include "gz/transport/WaitHelpers.hh"
 
 #include <gz/utils/Environment.hh>
 
@@ -45,6 +60,7 @@ static std::string     g_partition; // NOLINT(*)
 static std::streambuf *g_stdOutFile;
 static std::streambuf *g_stdErrFile;
 static int             g_onewayData = 0;
+static int             g_echoTopicCount = 0;
 
 // \brief Redirect stdout and stderr to streams.
 void redirectIO(std::stringstream &_stdOutBuffer,
@@ -560,6 +576,216 @@ TEST(gzTest, cmdTopicEchoOutputFormats)
   clearIOStreams(stdOutBuffer, stdErrBuffer);
 
   restoreIO();
+}
+
+//////////////////////////////////////////////////
+/// \brief Publish messages and echo exactly that many with cmdTopicEcho.
+/// \param[in] _msgs Messages to publish. They must have the same type.
+/// \param[in] _field Path of the field to echo, or null for all the message.
+/// \param[in] _format Message output format.
+/// \return What was printed to stdout, followed by "ERR: " and what was
+/// printed to stderr if there was anything.
+template <typename MessageT>
+std::string echoOutput(const std::vector<MessageT> &_msgs, const char *_field,
+  MsgOutputFormat _format = MsgOutputFormat::kDefault)
+{
+  // Use a new topic every time, as the message type can change.
+  const std::string topic =
+    "/echo_field_" + std::to_string(g_echoTopicCount++);
+
+  std::stringstream stdOutBuffer;
+  std::stringstream stdErrBuffer;
+  redirectIO(stdOutBuffer, stdErrBuffer);
+
+  transport::Node node;
+  auto pub = node.Advertise<MessageT>(topic);
+  auto echo = std::async(std::launch::async, [&]
+  {
+    return cmdTopicEcho(topic.c_str(), -1, static_cast<int>(_msgs.size()),
+      _format, _field);
+  });
+
+  EXPECT_TRUE(transport::waitUntil([&pub]{return pub.HasConnections();},
+    std::chrono::milliseconds(5000), std::chrono::milliseconds(10)));
+  for (const auto &msg : _msgs)
+    EXPECT_TRUE(pub.Publish(msg));
+
+  // cmdTopicEcho only returns if every message is received and counted. It
+  // cannot be cancelled, and even the destructor of the future waits for it, so
+  // end the process instead of blocking the test forever.
+  if (echo.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+  {
+    ADD_FAILURE() << "cmdTopicEcho did not return. Topic [" << topic << "]";
+    std::_Exit(EXIT_FAILURE);
+  }
+  const int exitCode = echo.get();
+  restoreIO();
+
+  // Only an invalid field is an error.
+  EXPECT_EQ(stdErrBuffer.str().empty(), exitCode == 0) << stdErrBuffer.str();
+
+  std::string output = stdOutBuffer.str();
+  if (!stdErrBuffer.str().empty())
+    output += "ERR: " + stdErrBuffer.str();
+  return output;
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that cmdTopicEcho prints a field of each supported type.
+TEST(gzTest, cmdTopicEchoFieldTypes)
+{
+  msgs::Image image;
+  image.set_width(320);
+  image.set_pixel_format_type(msgs::RGB_INT8);
+  EXPECT_EQ("320\n", echoOutput<msgs::Image>({image}, "width"));
+  EXPECT_EQ("RGB_INT8\n",
+    echoOutput<msgs::Image>({image}, "pixel_format_type"));
+
+  // An enum value without a name is printed as a number.
+  image.set_pixel_format_type(static_cast<msgs::PixelFormatType>(99));
+  EXPECT_EQ("99\n", echoOutput<msgs::Image>({image}, "pixel_format_type"));
+
+  msgs::Int32 int32Msg;
+  int32Msg.set_data(-5);
+  EXPECT_EQ("-5\n", echoOutput<msgs::Int32>({int32Msg}, "data"));
+
+  msgs::Duration duration;
+  duration.set_sec(std::numeric_limits<int64_t>::min());
+  EXPECT_EQ("-9223372036854775808\n",
+    echoOutput<msgs::Duration>({duration}, "sec"));
+
+  msgs::Discovery discovery;
+  discovery.mutable_pub()->mutable_msg_pub()->set_msgs_per_sec(
+    std::numeric_limits<uint64_t>::max());
+  EXPECT_EQ("18446744073709551615\n",
+    echoOutput<msgs::Discovery>({discovery}, "pub.msg_pub.msgs_per_sec"));
+
+  // Floating point values are printed without losing precision.
+  msgs::Float floatMsg;
+  floatMsg.set_data(0.1f);
+  EXPECT_EQ("0.1\n", echoOutput<msgs::Float>({floatMsg}, "data"));
+
+  msgs::Double doubleMsg;
+  doubleMsg.set_data(1234567.890123);
+  EXPECT_EQ("1234567.890123\n",
+    echoOutput<msgs::Double>({doubleMsg}, "data"));
+
+  msgs::Boolean trueMsg;
+  trueMsg.set_data(true);
+  EXPECT_EQ("true\nfalse\n",
+    echoOutput<msgs::Boolean>({trueMsg, msgs::Boolean()}, "data"));
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that cmdTopicEcho prints a string field in a single line.
+TEST(gzTest, cmdTopicEchoFieldString)
+{
+  msgs::StringMsg text;
+  text.set_data("some \"text\"");
+  msgs::StringMsg lines;
+  lines.set_data("one\r\ntwo \\n");
+
+  EXPECT_EQ("some \"text\"\n\none\\r\\ntwo \\\\n\n",
+    echoOutput<msgs::StringMsg>({text, msgs::StringMsg(), lines}, "data"));
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that cmdTopicEcho tells a zero from a field that is not set.
+TEST(gzTest, cmdTopicEchoFieldPresence)
+{
+  // The scalar has no presence, but the message that contains it does.
+  msgs::Pose two;
+  two.mutable_position()->set_x(2);
+  msgs::Pose zero;
+  zero.mutable_position()->set_x(0);
+  msgs::Pose noPosition;
+  noPosition.set_name("no position");
+  EXPECT_EQ("2\n0\n<unset>\n",
+    echoOutput<msgs::Pose>({two, zero, noPosition}, "position.x"));
+
+  // Without presence, a field that was never set has its default value.
+  EXPECT_EQ("0\n", echoOutput<msgs::Pose>({msgs::Pose()}, "id"));
+
+  // The members of a oneof have presence.
+  msgs::Any intZero;
+  intZero.set_int_value(0);
+  msgs::Any other;
+  other.set_double_value(1.5);
+  EXPECT_EQ("0\n<unset>\n<unset>\n",
+    echoOutput<msgs::Any>({intZero, other, msgs::Any()}, "int_value"));
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that cmdTopicEcho reports a field path that is not valid for
+/// the message, and that those messages are counted.
+TEST(gzTest, cmdTopicEchoFieldInvalid)
+{
+  const msgs::Image image;
+  EXPECT_EQ("ERR: Invalid field path [wdth]. "
+    "Message type [gz.msgs.Image] has no field [wdth].\n",
+    echoOutput<msgs::Image>({image}, "wdth"));
+  EXPECT_EQ("ERR: Invalid field path [width.x]. "
+    "Field [width] is not a message, so it has no field [x].\n",
+    echoOutput<msgs::Image>({image}, "width.x"));
+  EXPECT_EQ("ERR: Invalid field path [data]. "
+    "Field [data] has unsupported type [bytes].\n",
+    echoOutput<msgs::Image>({image}, "data"));
+
+  // The path is not valid, regardless of the position not being set.
+  // The error is not repeated for each message.
+  EXPECT_EQ("ERR: Invalid field path [position.w]. "
+    "Message type [gz.msgs.Vector3d] has no field [w].\n",
+    echoOutput<msgs::Pose>({msgs::Pose(), msgs::Pose()}, "position.w"));
+  EXPECT_EQ("ERR: Invalid field path [position]. Field [position] is a "
+    "message of type [gz.msgs.Vector3d]. Select one of its fields.\n",
+    echoOutput<msgs::Pose>({msgs::Pose()}, "position"));
+
+  // Repeated fields and maps, at the end and in the middle of the path.
+  EXPECT_EQ("ERR: Invalid field path [children]. "
+    "Repeated field [children] is not supported.\n",
+    echoOutput<msgs::Param>({msgs::Param()}, "children"));
+  EXPECT_EQ("ERR: Invalid field path [header.data.key]. "
+    "Repeated field [data] is not supported.\n",
+    echoOutput<msgs::Param>({msgs::Param()}, "header.data.key"));
+  EXPECT_EQ("ERR: Invalid field path [params]. "
+    "Map field [params] is not supported.\n",
+    echoOutput<msgs::Param>({msgs::Param()}, "params"));
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that cmdTopicEcho rejects an empty path, or a path with an
+/// empty name, without waiting for messages.
+TEST(gzTest, cmdTopicEchoFieldEmpty)
+{
+  for (const std::string path : {"", ".", ".x", "position.", "position..x"})
+  {
+    std::stringstream stdOutBuffer;
+    std::stringstream stdErrBuffer;
+    redirectIO(stdOutBuffer, stdErrBuffer);
+    const int exitCode = cmdTopicEcho(g_topic.c_str(), -1, 1,
+      MsgOutputFormat::kDefault, path.c_str());
+    restoreIO();
+
+    EXPECT_NE(0, exitCode);
+    EXPECT_EQ("", stdOutBuffer.str());
+    EXPECT_EQ("Invalid field path [" + path +
+      "]. Field names must not be empty.\n", stdErrBuffer.str());
+  }
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that cmdTopicEcho prints entire messages without a field.
+TEST(gzTest, cmdTopicEchoNoField)
+{
+  msgs::Pose pose;
+  pose.set_name("foo");
+  pose.mutable_position()->set_x(2);
+
+  EXPECT_EQ("name: \"foo\"\nposition {\n  x: 2\n}\n\n\n",
+    echoOutput<msgs::Pose>({pose, msgs::Pose()}, nullptr));
+  EXPECT_EQ("{\"name\":\"foo\",\"position\":{\"x\":2}}\n{}\n",
+    echoOutput<msgs::Pose>({pose, msgs::Pose()}, nullptr,
+      MsgOutputFormat::kJSON));
 }
 
 /////////////////////////////////////////////////
