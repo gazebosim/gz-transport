@@ -17,6 +17,9 @@
  *
  */
 
+#include <optional>
+#include <string>
+
 #include <gz/utils/cli/CLI.hpp>
 #include <gz/utils/cli/GzFormatter.hpp>
 
@@ -60,6 +63,9 @@ struct TopicOptions
 
   /// \brief Message output format
   MsgOutputFormat msgOutputFormat {MsgOutputFormat::kDefault};
+
+  /// \brief Path of the only message field to echo, if any
+  std::optional<std::string> field;
 };
 
 //////////////////////////////////////////////////
@@ -80,9 +86,15 @@ void runTopicCommand(const TopicOptions &_opt)
                   _opt.msgData.c_str());
       break;
     case TopicCommand::kTopicEcho:
-      cmdTopicEcho(_opt.topic.c_str(), _opt.duration, _opt.count,
-                   _opt.msgOutputFormat);
+    {
+      const int exitCode = cmdTopicEcho(_opt.topic.c_str(), _opt.duration,
+          _opt.count, _opt.msgOutputFormat,
+          _opt.field ? _opt.field->c_str() : nullptr);
+      // This ends the program without printing anything else.
+      if (exitCode != 0)
+        throw CLI::RuntimeError(exitCode);
       break;
+    }
     case TopicCommand::kTopicFrequency:
       cmdTopicFrequency(_opt.topic.c_str());
       break;
@@ -128,7 +140,7 @@ R"(Get info about a topic. E.g.:
   gz topic -i -t /foo)")
     ->needs(topicOpt);
 
-  command->add_flag_callback("-e,--echo",
+  auto echoOpt = command->add_flag_callback("-e,--echo",
     [opt](){
       opt->command = TopicCommand::kTopicEcho;
     },
@@ -144,9 +156,18 @@ R"(Calculate the frequency of a topic:
   gz topic -f -t /foo)")
     ->needs(topicOpt);
 
-  command->add_flag_callback("--json-output",
+  auto jsonOpt = command->add_flag_callback("--json-output",
       [opt]() { opt->msgOutputFormat = MsgOutputFormat::kJSON; },
       "Output messages in JSON format.");
+
+  _app.add_option("--field",
+                  opt->field,
+R"(Echo only this field of each message. Use dots
+to select nested fields. Prints <unset> if the
+field or its parent message is not set. E.g.:
+  gz topic -e -t /foo --field position.x)")
+    ->needs(echoOpt)
+    ->excludes(jsonOpt);
 
   command->add_option_function<std::string>("-p,--pub",
       [opt](const std::string &_msgData){

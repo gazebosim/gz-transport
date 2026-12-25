@@ -26,6 +26,7 @@
 #include <iostream>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +35,8 @@
 #pragma warning(push)
 #pragma warning(disable: 4251)
 #endif
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/util/json_util.h>
 #include <gz/msgs/empty.pb.h>
@@ -51,6 +54,208 @@
 
 namespace gz::transport
 {
+namespace
+{
+/// \brief Text printed when the selected field is not set.
+constexpr const char *kUnsetField = "<unset>";
+
+//////////////////////////////////////////////////
+/// \brief Split a dot-separated field path into field names.
+/// \param[in] _path Field path, e.g. "position.x".
+/// \return The field names, or an empty vector if the path or any of its
+/// names is empty.
+std::vector<std::string> splitFieldPath(const std::string &_path)
+{
+  std::vector<std::string> names;
+  std::size_t begin = 0;
+  while (true)
+  {
+    const std::size_t end = _path.find('.', begin);
+    names.push_back(_path.substr(begin, end - begin));
+    if (names.back().empty())
+      return {};
+    if (end == std::string::npos)
+      return names;
+    begin = end + 1;
+  }
+}
+
+//////////////////////////////////////////////////
+/// \brief Resolve field names against a message type. Only the type is
+/// inspected, so an invalid path is reported even when a message along the
+/// path is not set.
+/// \param[in] _type Message type where the path starts.
+/// \param[in] _names Field names, from the outermost to the innermost.
+/// \param[out] _fields Descriptors of the fields along the path.
+/// \param[out] _error Reason of the failure.
+/// \return True if the path leads to a field that can be printed.
+bool resolveFieldPath(const google::protobuf::Descriptor *_type,
+  const std::vector<std::string> &_names,
+  std::vector<const google::protobuf::FieldDescriptor *> &_fields,
+  std::string &_error)
+{
+  using google::protobuf::FieldDescriptor;
+
+  const google::protobuf::Descriptor *type = _type;
+  for (std::size_t i = 0; i < _names.size(); ++i)
+  {
+    const std::string &name = _names[i];
+    const FieldDescriptor *field = type->FindFieldByName(name);
+    if (!field)
+    {
+      _error = "Message type [" + std::string(type->full_name()) +
+        "] has no field [" + name + "]";
+      return false;
+    }
+
+    if (field->is_repeated())
+    {
+      _error = std::string(field->is_map() ? "Map" : "Repeated") +
+        " field [" + name + "] is not supported";
+      return false;
+    }
+
+    const bool isLast = i + 1 == _names.size();
+    const bool isMessage =
+      field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE;
+    if (!isLast && !isMessage)
+    {
+      _error = "Field [" + name + "] is not a message, so it has no field [" +
+        _names[i + 1] + "]";
+      return false;
+    }
+
+    if (isLast && isMessage)
+    {
+      _error = "Field [" + name + "] is a message of type [" +
+        std::string(field->message_type()->full_name()) +
+        "]. Select one of its fields";
+      return false;
+    }
+
+    if (field->type() == FieldDescriptor::TYPE_BYTES)
+    {
+      _error = "Field [" + name + "] has unsupported type [bytes]";
+      return false;
+    }
+
+    _fields.push_back(field);
+    type = field->message_type();
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////
+/// \brief Escape the characters that would split a string over several lines.
+/// Backslashes are escaped too, so that the result is not ambiguous.
+/// \param[in] _str Input string.
+/// \return The string in a single line.
+std::string escapeLineBreaks(const std::string &_str)
+{
+  std::string result;
+  for (const char c : _str)
+  {
+    switch (c)
+    {
+      case '\n':
+        result += "\\n";
+        break;
+      case '\r':
+        result += "\\r";
+        break;
+      case '\\':
+        result += "\\\\";
+        break;
+      default:
+        result += c;
+    }
+  }
+  return result;
+}
+
+//////////////////////////////////////////////////
+/// \brief Get the text of a singular scalar or enum field.
+/// \param[in] _msg Message that directly contains the field.
+/// \param[in] _field Field descriptor, accepted by resolveFieldPath().
+/// \return Value of the field in a single line.
+std::string fieldValueToString(const google::protobuf::Message &_msg,
+  const google::protobuf::FieldDescriptor *_field)
+{
+  using google::protobuf::FieldDescriptor;
+
+  const google::protobuf::Reflection *reflection = _msg.GetReflection();
+  switch (_field->cpp_type())
+  {
+    case FieldDescriptor::CPPTYPE_INT32:
+      return std::to_string(reflection->GetInt32(_msg, _field));
+    case FieldDescriptor::CPPTYPE_INT64:
+      return std::to_string(reflection->GetInt64(_msg, _field));
+    case FieldDescriptor::CPPTYPE_UINT32:
+      return std::to_string(reflection->GetUInt32(_msg, _field));
+    case FieldDescriptor::CPPTYPE_UINT64:
+      return std::to_string(reflection->GetUInt64(_msg, _field));
+    case FieldDescriptor::CPPTYPE_BOOL:
+      return reflection->GetBool(_msg, _field) ? "true" : "false";
+    case FieldDescriptor::CPPTYPE_STRING:
+      return escapeLineBreaks(reflection->GetString(_msg, _field));
+    case FieldDescriptor::CPPTYPE_ENUM:
+    {
+      // Proto3 enums are open: print the number if the value has no name.
+      const int number = reflection->GetEnumValue(_msg, _field);
+      const auto *value = _field->enum_type()->FindValueByNumber(number);
+      return value ? std::string(value->name()) : std::to_string(number);
+    }
+    case FieldDescriptor::CPPTYPE_FLOAT:
+    case FieldDescriptor::CPPTYPE_DOUBLE:
+    default:
+    {
+      // Protobuf picks the getter and the shortest text that preserves the
+      // value, so numbers look the same as when echoing the entire message.
+      std::string text;
+      google::protobuf::TextFormat::PrintFieldValueToString(
+        _msg, _field, -1, &text);
+      return text;
+    }
+  }
+}
+
+//////////////////////////////////////////////////
+/// \brief Get the text of the field selected by a path.
+/// \param[in] _msg Message where the path starts.
+/// \param[in] _names Field names, from the outermost to the innermost.
+/// \param[out] _text Value of the field, or kUnsetField if it is not set.
+/// \param[out] _error Reason of the failure.
+/// \return True if the path is valid for this message.
+bool selectField(const google::protobuf::Message &_msg,
+  const std::vector<std::string> &_names, std::string &_text,
+  std::string &_error)
+{
+  std::vector<const google::protobuf::FieldDescriptor *> fields;
+  if (!resolveFieldPath(_msg.GetDescriptor(), _names, fields, _error))
+    return false;
+
+  const google::protobuf::Message *msg = &_msg;
+  for (const auto *field : fields)
+  {
+    const google::protobuf::Reflection *reflection = msg->GetReflection();
+
+    // Fields without presence (e.g. plain proto3 scalars) cannot be told
+    // apart from their default value, so their value is always printed.
+    if (field->has_presence() && !reflection->HasField(*msg, field))
+    {
+      _text = kUnsetField;
+      return true;
+    }
+
+    if (field == fields.back())
+      _text = fieldValueToString(*msg, field);
+    else
+      msg = &reflection->GetMessage(*msg, field);
+  }
+  return true;
+}
+}  // namespace
+
 //////////////////////////////////////////////////
 extern "C" void cmdTopicList()
 {
@@ -401,22 +606,54 @@ extern "C" void cmdServiceReq(const char *_service,
 }
 
 //////////////////////////////////////////////////
-extern "C" void cmdTopicEcho(const char *_topic,
-  const double _duration, int _count, MsgOutputFormat _outputFormat)
+extern "C" int cmdTopicEcho(const char *_topic,
+  const double _duration, int _count, MsgOutputFormat _outputFormat,
+  const char *_field)
 {
   if (!_topic || std::string(_topic).empty())
   {
     std::cerr << "Invalid topic. Topic must not be empty.\n";
-    return;
+    return 0;
+  }
+
+  std::vector<std::string> fieldNames;
+  if (_field)
+  {
+    fieldNames = splitFieldPath(_field);
+    if (fieldNames.empty())
+    {
+      std::cerr << "Invalid field path [" << _field
+        << "]. Field names must not be empty.\n";
+      return 1;
+    }
   }
 
   std::mutex mutex;
   std::condition_variable condition;
   int count = 0;
 
+  // Reasons why _field is not valid. Each one is printed only once.
+  std::set<std::string> fieldErrors;
+
   std::function<void(const ProtoMsg&)> cb = [&](const ProtoMsg &_msg)
   {
     std::lock_guard<std::mutex> lock(mutex);
+    if (_field)
+    {
+      std::string text;
+      std::string error;
+      if (selectField(_msg, fieldNames, text, error))
+        std::cout << text << std::endl;
+      else if (fieldErrors.insert(error).second)
+      {
+        std::cerr << "Invalid field path [" << _field << "]. " << error
+          << ".\n";
+      }
+      ++count;
+      condition.notify_one();
+      return;
+    }
+
     switch (_outputFormat)
     {
       case MsgOutputFormat::kDefault:
@@ -452,15 +689,21 @@ extern "C" void cmdTopicEcho(const char *_topic,
     condition.notify_one();
   };
 
+  auto exitCode = [&]
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    return fieldErrors.empty() ? 0 : 1;
+  };
+
   Node node;
   if (!node.Subscribe(_topic, cb))
-    return;
+    return 0;
 
   if (_duration >= 0)
   {
     std::this_thread::sleep_for(std::chrono::milliseconds(
       static_cast<int64_t>(_duration * 1000)));
-    return;
+    return exitCode();
   }
 
   // Wait forever if _count <= 0. Otherwise wait for a specific number of
@@ -477,6 +720,7 @@ extern "C" void cmdTopicEcho(const char *_topic,
       condition.wait(lock, [&]{return count >= _count;});
     }
   }
+  return exitCode();
 }
 
 //////////////////////////////////////////////////

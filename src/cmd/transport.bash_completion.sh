@@ -74,6 +74,7 @@ GZ_TOPIC_COMPLETION_LIST="
   -p --pub
   -v --version
   --json-output
+  --field
 "
 
 function __get_comp_from_list {
