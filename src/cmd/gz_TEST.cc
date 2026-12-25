@@ -637,6 +637,77 @@ TEST(gzTest, TopicEchoNum)
 }
 
 //////////////////////////////////////////////////
+/// \brief Check 'gz topic -e --field' running the publisher on a separate
+/// process.
+TEST(gzTest, TopicEchoField)
+{
+  // Use another partition, as the publishers launched by previous tests could
+  // still be running.
+  const std::string partition = testing::getRandomNumber();
+  gz::utils::setenv("GZ_PARTITION", partition);
+
+  // Launch a new publisher process that advertises a topic.
+  auto proc = gz::utils::Subprocess(
+    {test_executables::kTwoProcsPublisher, partition});
+
+  auto output = custom_exec_str(
+    {"topic", "-e", "-t", "/foo", "-n", "2", "--field", "y"});
+  gz::utils::setenv("GZ_PARTITION", g_partition);
+
+  EXPECT_EQ(0, output.code);
+  EXPECT_EQ("2\n2\n", output.cout);
+  EXPECT_EQ("", output.cerr);
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that 'gz topic -e -n 1 --field' ends when the message does
+/// not have the field.
+TEST(gzTest, TopicEchoFieldUnknown)
+{
+  // Use another partition, as the publishers launched by previous tests could
+  // still be running.
+  const std::string partition = testing::getRandomNumber();
+  gz::utils::setenv("GZ_PARTITION", partition);
+
+  // Launch a new publisher process that advertises a topic.
+  auto proc = gz::utils::Subprocess(
+    {test_executables::kTwoProcsPublisher, partition});
+
+  auto output = custom_exec_str(
+    {"topic", "-e", "-t", "/foo", "-n", "1", "--field", "w"});
+  gz::utils::setenv("GZ_PARTITION", g_partition);
+
+  EXPECT_NE(0, output.code);
+  EXPECT_EQ("", output.cout);
+  EXPECT_EQ("Invalid field path [w]. "
+    "Message type [gz.msgs.Vector3d] has no field [w].\n", output.cerr);
+}
+
+//////////////////////////////////////////////////
+/// \brief Check the options that 'gz topic --field' can be used with.
+TEST(gzTest, TopicEchoFieldOptions)
+{
+  // It requires --echo.
+  auto output = custom_exec_str({"topic", "-l", "--field", "x"});
+  EXPECT_NE(0, output.code);
+  EXPECT_NE(std::string::npos, output.cerr.find("--field requires"))
+    << output.cerr;
+
+  // It excludes --json-output.
+  output = custom_exec_str({"topic", "-e", "-t", "/foo", "-n", "1",
+    "--json-output", "--field", "x"});
+  EXPECT_NE(0, output.code);
+  EXPECT_NE(std::string::npos, output.cerr.find("excludes"))
+    << output.cerr;
+
+  // An empty path is not the same as not using the option.
+  output = custom_exec_str({"topic", "-e", "-t", "/foo", "-n", "1",
+    "--field="});
+  EXPECT_EQ("", output.cout);
+  EXPECT_NE("", output.cerr);
+}
+
+//////////////////////////////////////////////////
 /// \brief Check 'gz service --help' message and bash completion script for
 /// consistent flags
 TEST(gzTest, GZ_UTILS_TEST_ENABLED_ONLY_ON_LINUX(ServiceHelpVsCompletionFlags))
