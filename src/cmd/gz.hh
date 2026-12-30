@@ -26,6 +26,7 @@
 #include <cstring>
 #include <functional>
 #include <iosfwd>
+#include <string>
 
 #include "gz/transport/Export.hh"
 #include "gz/transport/TransportTypes.hh"
@@ -119,17 +120,30 @@ extern "C" {
 /// or string field, and each field before the last one must be a singular
 /// message. One line is printed per message: the value of the field, or
 /// "<unset>" when the field, or a message containing it, tracks presence and
-/// is not set. If the path is not valid for the type of a message, nothing is
-/// printed for it, but it still counts towards _count. Each different error is
-/// printed once to stderr. Null prints the entire message.
-/// \return Non-zero if _field is empty, or not valid for some message received.
-/// Zero otherwise: other errors are only printed.
+/// is not set. Null prints the entire message.
+/// \return Non-zero if _field is not valid. An empty field name is reported
+/// without waiting for messages. A path that is not valid for the type of a
+/// received message is reported on the first of those messages, regardless of
+/// _duration and _count. Zero otherwise: other errors are only printed.
 extern "C" int cmdTopicEcho(const char *_topic, const double _duration,
                             int _count, MsgOutputFormat _outputFormat,
                             const char *_field = nullptr);
 
 namespace gz::transport
 {
+  /// \brief Create a callback that prints one field of each message in its
+  /// own line. The path is resolved once per message type. The caller must
+  /// keep `_out`, `_err` and the descriptors of the received messages alive
+  /// for the lifetime of the returned callback and any copy of it.
+  /// \param[in] _field Path of the field. See cmdTopicEcho().
+  /// \param[out] _out Field values.
+  /// \param[out] _err Diagnostics.
+  /// \return Callback that returns false, after printing the reason, if the
+  /// path is not valid for the type of the message. The callback is empty if
+  /// the path has an empty field name.
+  std::function<bool(const ProtoMsg &)> topicFieldCallback(
+      const std::string &_field, std::ostream &_out, std::ostream &_err);
+
   /// \brief Number of samples in one frequency report, giving ten intervals.
   constexpr std::size_t kFrequencySamples = 11;
 

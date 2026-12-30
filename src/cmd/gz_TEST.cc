@@ -660,27 +660,84 @@ TEST(gzTest, TopicEchoField)
 }
 
 //////////////////////////////////////////////////
-/// \brief Check that 'gz topic -e -n 1 --field' ends when the message does
-/// not have the field.
+/// \brief Check that 'gz topic -e --field' fails with the first message that
+/// does not have the field, regardless of the options that limit the output.
 TEST(gzTest, TopicEchoFieldUnknown)
 {
-  // Use another partition, as the publishers launched by previous tests could
-  // still be running.
-  const std::string partition = testing::getRandomNumber();
-  gz::utils::setenv("GZ_PARTITION", partition);
+  const std::string topic = "/echo_field_unknown";
+  transport::Node node;
+  auto pub = node.Advertise<msgs::Vector3d>(topic);
 
-  // Launch a new publisher process that advertises a topic.
-  auto proc = gz::utils::Subprocess(
-    {test_executables::kTwoProcsPublisher, partition});
+  const std::vector<std::vector<std::string>> limits =
+    {{}, {"-n", "1000000"}, {"-d", "3600"}};
+  for (const auto &limit : limits)
+  {
+    SCOPED_TRACE(limit.empty() ? "no limit" : limit.front());
+    std::vector<std::string> args = {test_executables::kGzExe,
+      "topic", "-e", "-t", topic, "--field", "w"};
+    args.insert(args.end(), limit.begin(), limit.end());
+    args.insert(args.end(), {"--force-version", kGzVersion});
 
-  auto output = custom_exec_str(
-    {"topic", "-e", "-t", "/foo", "-n", "1", "--field", "w"});
-  gz::utils::setenv("GZ_PARTITION", g_partition);
+    // Do not join the process before it ends, as that could block forever.
+    auto proc = gz::utils::Subprocess(args);
+    const bool ended = transport::waitUntil([&]
+    {
+      pub.Publish(msgs::Vector3d());
+      return !proc.Alive();
+    }, std::chrono::seconds(20), std::chrono::milliseconds(50));
+    if (!ended)
+      proc.Terminate();
+    ASSERT_TRUE(ended);
 
-  EXPECT_NE(0, output.code);
-  EXPECT_EQ("", output.cout);
-  EXPECT_EQ("Invalid field path [w]. "
-    "Message type [gz.msgs.Vector3d] has no field [w].\n", output.cerr);
+    EXPECT_EQ(1, proc.Join());
+    EXPECT_EQ("", proc.Stdout());
+    EXPECT_EQ("Invalid field path [w]. "
+      "Message type [gz.msgs.Vector3d] has no field [w].\n", proc.Stderr());
+  }
+}
+
+//////////////////////////////////////////////////
+/// \brief Check that SIGINT and SIGTERM end 'gz topic -e' without an error,
+/// with and without '--field'.
+TEST(gzTest, GZ_UTILS_TEST_ENABLED_ONLY_ON_LINUX(TopicEchoShutdown))
+{
+  const std::string topic = "/echo_shutdown";
+  transport::Node node;
+  auto pub = node.Advertise<msgs::Vector3d>(topic);
+  msgs::Vector3d msg;
+  msg.set_x(1);
+
+  // Send the signal after the first line of output, and print that line and
+  // the exit code of the command.
+  const std::string script =
+    "signal=$1; shift; exec 3< <(exec \"$@\"); pid=$!; read -r line <&3; "
+    "kill -$signal $pid; wait $pid; echo \"$line, $?\"";
+
+  for (const std::string signal : {"INT", "TERM"})
+  {
+    for (const bool useField : {true, false})
+    {
+      SCOPED_TRACE(signal + (useField ? " with field" : " without field"));
+      std::vector<std::string> args = {"/usr/bin/bash", "-c", script, "bash",
+        signal, test_executables::kGzExe, "topic", "-e", "-t", topic};
+      if (useField)
+        args.insert(args.end(), {"--field", "x"});
+      args.insert(args.end(), {"--force-version", kGzVersion});
+
+      auto proc = gz::utils::Subprocess(args);
+      const bool ended = transport::waitUntil([&]
+      {
+        pub.Publish(msg);
+        return !proc.Alive();
+      }, std::chrono::seconds(20), std::chrono::milliseconds(50));
+      if (!ended)
+        proc.Terminate();
+      ASSERT_TRUE(ended);
+
+      EXPECT_EQ(useField ? "1, 0\n" : "x: 1, 0\n", proc.Stdout());
+      EXPECT_EQ("", proc.Stderr());
+    }
+  }
 }
 
 //////////////////////////////////////////////////

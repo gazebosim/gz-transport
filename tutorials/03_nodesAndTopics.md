@@ -149,3 +149,30 @@ Repeated stamps are skipped. A stamp of zero is valid, including after a
 simulation reset. The command warns once per issue and waits for ten
 positive intervals without switching clocks. Message types without a
 `gz.msgs.Header` header can only be measured by arrival time.
+
+## Echoing a single field
+
+To print only one field of each message received, run
+
+~~~sh
+gz topic -e -t /camera --field width
+~~~
+
+Use dots to select a field of a nested message.
+
+~~~sh
+gz topic -e -t /pose --field position.x
+~~~
+
+The command prints one line per message received. Strings are quoted, and
+their control characters are escaped. The line is `<unset>` if the field, or a
+message that contains it, tracks presence and is not set. Other fields that
+were never set print their default value.
+
+You can select singular scalar and enum fields. Repeated fields, maps, bytes
+and entire nested messages are not supported. If the path is not valid for the
+type of a message received, the command prints an error and exits immediately
+with a non-zero status, even if you use `-n` or `-d`.
+
+The `--field` option requires `--echo` and cannot be combined with
+`--json-output`.
