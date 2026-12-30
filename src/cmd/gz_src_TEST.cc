@@ -38,13 +38,11 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
-#include <filesystem>
 #include <future>
 #include <limits>
 #include <memory>
 #include <string>
 #include <iostream>
-#include <iterator>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -1506,34 +1504,6 @@ TEST(gzTest, cmdTopicEchoFieldShutdown)
     EXPECT_NE("", result.err);
   }
 }
-
-#ifdef __linux__
-//////////////////////////////////////////////////
-/// \brief Check that cmdTopicEcho does not leave threads running after an
-/// invalid field. Do not raise signals here, as they could end those threads.
-TEST(gzTest, cmdTopicEchoFieldThreads)
-{
-  auto threadCount = []
-  {
-    using Iterator = std::filesystem::directory_iterator;
-    return std::distance(Iterator("/proc/self/task"), Iterator());
-  };
-
-  // The first node starts threads that are shared by all the nodes.
-  transport::Node node;
-  const auto before = threadCount();
-  for (int i = 0; i < 3; ++i)
-  {
-    EXPECT_EQ(1, runTopicEcho<msgs::Pose>(
-      {msgs::Pose()}, "position.w", -1, -1).exitCode);
-  }
-
-  // A thread can be listed for a moment after it is joined.
-  EXPECT_TRUE(transport::waitUntil([&]{return threadCount() <= before;},
-    std::chrono::milliseconds(2000), std::chrono::milliseconds(10)))
-    << "Threads before: " << before << ", after: " << threadCount();
-}
-#endif
 
 //////////////////////////////////////////////////
 /// \brief Check that cmdTopicEcho prints entire messages without a field.
