@@ -18,14 +18,19 @@
 */
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <ctime>
 #include <functional>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <mutex>
-#include <numeric>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +39,7 @@
 #pragma warning(push)
 #pragma warning(disable: 4251)
 #endif
+#include <google/protobuf/descriptor.h>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/util/json_util.h>
 #include <gz/msgs/empty.pb.h>
@@ -48,6 +54,12 @@
 #include "gz/transport/Helpers.hh"
 #include "gz/transport/Node.hh"
 #include "gz/transport/WaitHelpers.hh"
+
+// Windows headers included via Node.hh define GetMessage as GetMessageA,
+// which collides with google::protobuf::Reflection::GetMessage.
+#ifdef GetMessage
+#undef GetMessage
+#endif
 
 namespace gz::transport
 {
@@ -480,70 +492,256 @@ extern "C" void cmdTopicEcho(const char *_topic,
 }
 
 //////////////////////////////////////////////////
-extern "C" void cmdTopicFrequency(const char *_topic)
+namespace
+{
+using google::protobuf::Descriptor;
+using google::protobuf::FieldDescriptor;
+
+/// \brief Reflection handles for header.stamp in one message type.
+struct StampFields
+{
+  const FieldDescriptor *header;
+  const FieldDescriptor *stamp;
+  const FieldDescriptor *sec;
+  const FieldDescriptor *nsec;
+};
+
+/// \brief Find a singular field by name and C++ type. A message field must
+/// also have the given type name. Names are compared rather than
+/// descriptors because dynamically loaded types live in their own pool.
+/// \param[in] _type Message descriptor to search.
+/// \param[in] _name Field name to look up.
+/// \param[in] _cppType Expected protobuf C++ field type.
+/// \param[in] _messageType Expected full message type name when `_cppType`
+/// is CPPTYPE_MESSAGE, or nullptr to skip the message type check.
+/// \return Matching field descriptor, or nullptr if none matches.
+const FieldDescriptor *singularField(const Descriptor *_type,
+    const char *_name, FieldDescriptor::CppType _cppType,
+    const char *_messageType = nullptr)
+{
+  const auto *field = _type->FindFieldByName(_name);
+  if (!field || field->is_repeated() || field->cpp_type() != _cppType ||
+      (_messageType &&
+       (!field->message_type() ||
+        field->message_type()->full_name() != _messageType)))
+  {
+    return nullptr;
+  }
+  return field;
+}
+
+/// \brief Resolve a gz.msgs.Header header with a gz.msgs.Time stamp.
+/// \param[in] _type Message descriptor to inspect.
+/// \return Reflection handles for header.stamp, or std::nullopt if `_type`
+/// has no matching header.stamp field.
+std::optional<StampFields> stampFields(const Descriptor *_type)
+{
+  const auto *header = singularField(_type, "header",
+      FieldDescriptor::CPPTYPE_MESSAGE, "gz.msgs.Header");
+  const auto *stamp = !header ? nullptr : singularField(
+      header->message_type(), "stamp", FieldDescriptor::CPPTYPE_MESSAGE,
+      "gz.msgs.Time");
+  if (!stamp)
+    return std::nullopt;
+
+  const auto *time = stamp->message_type();
+  const auto *sec =
+      singularField(time, "sec", FieldDescriptor::CPPTYPE_INT64);
+  const auto *nsec =
+      singularField(time, "nsec", FieldDescriptor::CPPTYPE_INT32);
+  if (!sec || !nsec)
+    return std::nullopt;
+  return StampFields{header, stamp, sec, nsec};
+}
+
+/// \brief Read a present header.stamp in nanoseconds. A present zero stamp
+/// is valid, for example at the start of a simulation.
+/// \param[in] _msg Message to read header.stamp from.
+/// \param[in] _fields Reflection handles for `_msg`.
+/// \return Stamp time in nanoseconds, or std::nullopt if the stamp is
+/// missing, invalid, or out of int64_t nanosecond range.
+std::optional<int64_t> headerTime(const ProtoMsg &_msg,
+                                  const StampFields &_fields)
+{
+  // An unset header reads as the default instance, which has no stamp.
+  const auto &header = _msg.GetReflection()->GetMessage(_msg, _fields.header);
+  if (!header.GetReflection()->HasField(header, _fields.stamp))
+    return std::nullopt;
+
+  const auto &stamp =
+      header.GetReflection()->GetMessage(header, _fields.stamp);
+  int64_t s = stamp.GetReflection()->GetInt64(stamp, _fields.sec);
+  int32_t ns = stamp.GetReflection()->GetInt32(stamp, _fields.nsec);
+  constexpr int32_t billion = 1000000000;
+  if (ns <= -billion || ns >= billion || (s > 0 && ns < 0))
+    return std::nullopt;
+
+  // gz::msgs::Set splits negative durations towards zero. Accept both
+  // (0, -50000000) and (-1, 950000000) for -50 ms. Keeping the parts
+  // the same sign also makes the product safe at INT64_MIN.
+  if (s < 0 && ns > 0)
+  {
+    ++s;
+    ns -= billion;
+  }
+  if ((s < 0 && s < (INT64_MIN - ns) / billion) ||
+      (s > 0 && s > (INT64_MAX - ns) / billion))
+  {
+    return std::nullopt;
+  }
+  return s * billion + ns;
+}
+}  // namespace
+
+//////////////////////////////////////////////////
+void printFrequencyReport(const FrequencySamples &_samples, bool _useHeader,
+                          std::ostream &_out)
+{
+  // Subtract before converting to double to keep short intervals at large
+  // epochs. The magnitude can exceed INT64_MAX, even for valid stamps.
+  const auto elapsedNs = [](int64_t _from, int64_t _to)
+  {
+    const auto [lo, hi] = std::minmax(_from, _to);
+    const auto ns = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+    return _to < _from ? -static_cast<double>(ns) : static_cast<double>(ns);
+  };
+
+  // The intervals sum to the difference between the endpoints. A coarse
+  // or adjusted arrival clock can give zero elapsed time.
+  std::array<double, kFrequencySamples - 1> intervals;
+  const double meanNs = elapsedNs(_samples.front(), _samples.back()) /
+      static_cast<double>(intervals.size());
+  const double rate = _samples.front() == _samples.back() ?
+      std::numeric_limits<double>::infinity() : 1e9 / meanNs;
+  double squares = 0.0;
+  for (size_t i = 0; i < intervals.size(); ++i)
+  {
+    const double ns = elapsedNs(_samples[i], _samples[i + 1]);
+    intervals[i] = ns / 1e9;
+    const double delta = ns - meanNs;
+    squares += delta * delta;
+  }
+  const auto [shortest, longest] =
+      std::minmax_element(intervals.begin(), intervals.end());
+
+  _out << "\n\n";
+  if (_useHeader)
+    _out << "time source: header.stamp\n";
+  for (size_t i = 0; i < intervals.size(); ++i)
+    _out << "interval [" << i << "]:    " << intervals[i] << "s\n";
+  _out << "average rate: " << rate << "\n"
+       << "min: " << *shortest << "s max: " << *longest
+       << "s std dev: "
+       << std::sqrt(squares / static_cast<double>(intervals.size())) / 1e9
+       << "s window: " << intervals.size() << std::endl;
+}
+
+//////////////////////////////////////////////////
+std::function<void(const ProtoMsg &)> topicFrequencyCallback(
+    bool _useHeader, std::ostream &_out, std::ostream &_err)
+{
+  enum Warning : uint32_t
+  {
+    kNoField = 1u << 0,
+    kInvalid = 1u << 1,
+    kRepeated = 1u << 2,
+    kDecreasing = 1u << 3,
+  };
+
+  struct Window
+  {
+    std::mutex mutex;
+    FrequencySamples samples;
+    size_t count{0};
+    uint32_t warned{0};
+  };
+
+  auto window = std::make_shared<Window>();
+  return [window, _useHeader, &_out, &_err](const ProtoMsg &_msg)
+  {
+    std::lock_guard<std::mutex> lock(window->mutex);
+    auto &samples = window->samples;
+    auto &count = window->count;
+    if (_useHeader)
+    {
+      const auto shouldWarn = [&window](Warning _flag)
+      {
+        if (window->warned & _flag)
+          return false;
+        window->warned |= _flag;
+        return true;
+      };
+      const auto fields = stampFields(_msg.GetDescriptor());
+      const auto stamp = fields ? headerTime(_msg, *fields) : std::nullopt;
+      if (!stamp)
+      {
+        // Warn once per issue, and never fall back to arrival time.
+        if (!fields)
+        {
+          if (shouldWarn(kNoField))
+          {
+            _err << _msg.GetTypeName() << " has no header.stamp field. "
+                 << "Use --time-source arrival for this topic.\n";
+          }
+        }
+        else if (shouldWarn(kInvalid))
+        {
+          _err << "Missing or invalid header.stamp on "
+               << _msg.GetTypeName() << ". Restarting frequency window.\n";
+        }
+        count = 0;
+        return;
+      }
+      if (count > 0 && *stamp == samples[count - 1])
+      {
+        if (shouldWarn(kRepeated))
+        {
+          _err << "Repeated header.stamp on " << _msg.GetTypeName()
+               << ". Skipping duplicate stamps.\n";
+        }
+        return;
+      }
+      if (count > 0 && *stamp < samples[count - 1])
+      {
+        if (shouldWarn(kDecreasing))
+        {
+          _err << "Decreasing header.stamp on " << _msg.GetTypeName()
+               << ". Restarting frequency window.\n";
+        }
+        count = 0;
+      }
+      samples[count++] = *stamp;
+      if (count < samples.size())
+        return;
+    }
+    else if (count < samples.size())
+    {
+      // Arrival time keeps its original cadence: sample eleven messages and
+      // report on the twelfth.
+      const auto now = std::chrono::system_clock::now().time_since_epoch();
+      samples[count++] =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+      return;
+    }
+
+    printFrequencyReport(samples, _useHeader, _out);
+
+    // Header time measures across reports from the last stamp.
+    samples.front() = samples.back();
+    count = _useHeader ? 1 : 0;
+  };
+}
+
+//////////////////////////////////////////////////
+extern "C" void cmdTopicFrequency(const char *_topic, bool _useHeader)
 {
   if (!_topic || std::string(_topic).empty())
   {
     std::cerr << "Invalid topic. Topic must not be empty.\n";
     return;
   }
-  using namespace std::chrono;
-  int count = 0;
-  const int samples = 11;
-  const int window = samples - 1;
-  std::vector<int64_t> timeV;
-  std::vector<float> intervalV;
-  float sum = 0.0;
-  float dev = 0.0;
-  float mean = 0.0;
-  float stdDev = 0.0;
 
-  std::function<void(const ProtoMsg&)> cb = [&](const ProtoMsg &)
-  {
-    if (count > samples || count == 0)
-    {
-      count = 0;
-      sum = 0.0;
-      dev = 0.0;
-      timeV.clear();
-      intervalV.clear();
-    }
-    if (count < samples)
-    {
-      time_point<system_clock> now = system_clock::now();
-      duration<int64_t, std::nano> duration = now.time_since_epoch();
-      timeV.push_back(duration.count());
-    }
-    else if (count == samples)
-    {
-      for (int i = 0; i < window; ++i)
-      {
-        intervalV.push_back(static_cast<float>((timeV[i+1]
-                      - timeV[i])) / 1e+9);
-      }
-      auto [min, max] = std::minmax_element(intervalV.begin(),
-                      intervalV.end());
-      mean = std::accumulate(std::begin(intervalV),
-                      std::end(intervalV), 0.0) / window;
-      for (auto interval : intervalV)
-      {
-        dev += pow(interval - mean, 2);
-      }
-      stdDev = sqrt(dev / window);
-      std::cout << "\n" << std::endl;
-      for(int i = 0; i < window; ++i)
-      {
-        std::cout << "interval [" << i << "]:    "
-          << intervalV[i] << "s" << std::endl;
-      }
-      std::cout << "average rate: " << 1.0 / mean << std::endl;
-      std::cout << "min: " << *min << "s max: " << *max
-                << "s std dev: " << stdDev << "s window: "
-                << window << std::endl;
-    }
-    ++count;
-  };
-
+  auto cb = topicFrequencyCallback(_useHeader, std::cout, std::cerr);
   Node node;
   if (!node.Subscribe(_topic, cb))
     return;
