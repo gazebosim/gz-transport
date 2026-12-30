@@ -20,9 +20,15 @@
 #ifndef GZ_TRANSPORT_GZ_HH_
 #define GZ_TRANSPORT_GZ_HH_
 
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <functional>
+#include <iosfwd>
 
 #include "gz/transport/Export.hh"
+#include "gz/transport/TransportTypes.hh"
 
 /// \brief External hook to execute 'gz topic -i' from the command line.
 /// \param[in] _topic Topic name.
@@ -110,9 +116,38 @@ extern "C" {
 extern "C" void cmdTopicEcho(const char *_topic, const double _duration,
                              int _count, MsgOutputFormat _outputFormat);
 
+namespace gz::transport
+{
+  /// \brief Number of samples in one frequency report, giving ten intervals.
+  constexpr std::size_t kFrequencySamples = 11;
+
+  /// \brief Sample times, in nanoseconds, for one frequency report.
+  using FrequencySamples = std::array<int64_t, kFrequencySamples>;
+
+  /// \brief Write one frequency report: each interval, the average rate,
+  /// and the min, max and standard deviation of the intervals.
+  /// \param[in] _samples Sample times in nanoseconds. Must be non-decreasing
+  /// when `_useHeader` is true.
+  /// \param[in] _useHeader True if the samples are header stamps.
+  /// \param[out] _out Stream that receives the report.
+  void printFrequencyReport(const FrequencySamples &_samples,
+                            bool _useHeader, std::ostream &_out);
+
+  /// \brief Create a frequency subscriber with independent sampling state.
+  /// The caller must keep `_out` and `_err` alive for the lifetime of the
+  /// returned callback and any subscription holding a copy of it.
+  /// \param[in] _useHeader Use header.stamp instead of arrival time.
+  /// \param[out] _out Frequency reports.
+  /// \param[out] _err Diagnostics.
+  /// \return Callback that tracks intervals and writes periodic reports.
+  std::function<void(const ProtoMsg &)> topicFrequencyCallback(
+      bool _useHeader, std::ostream &_out, std::ostream &_err);
+}  // namespace gz::transport
+
 /// \brief External hook to execute 'gz topic -f' from the command line.
 /// \param[in] _topic Topic name.
-extern "C" void cmdTopicFrequency(const char *_topic);
+/// \param[in] _useHeader Measure intervals using header.stamp.
+extern "C" void cmdTopicFrequency(const char *_topic, bool _useHeader = false);
 
 /// \brief External hook to read the library version.
 /// \return C-string representing the version. Ex.: 0.1.2
