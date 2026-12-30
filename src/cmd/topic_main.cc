@@ -60,6 +60,9 @@ struct TopicOptions
 
   /// \brief Message output format
   MsgOutputFormat msgOutputFormat {MsgOutputFormat::kDefault};
+
+  /// \brief Clock used to measure topic frequency.
+  std::string timeSource{"arrival"};
 };
 
 //////////////////////////////////////////////////
@@ -84,7 +87,7 @@ void runTopicCommand(const TopicOptions &_opt)
                    _opt.msgOutputFormat);
       break;
     case TopicCommand::kTopicFrequency:
-      cmdTopicFrequency(_opt.topic.c_str());
+      cmdTopicFrequency(_opt.topic.c_str(), _opt.timeSource == "header");
       break;
     case TopicCommand::kNone:
     default:
@@ -136,7 +139,7 @@ R"(Output data to screen. E.g.:
   gz topic -e -t /foo)")
     ->needs(topicOpt);
 
-  command->add_flag_callback("-f,--frequency",
+  auto frequencyOpt = command->add_flag_callback("-f,--frequency",
     [opt](){
       opt->command = TopicCommand::kTopicFrequency;
     },
@@ -160,6 +163,12 @@ the same used by google::protobuf::TextFormat::PrintToString(). E.g.:
     -p 'data:"Custom data"')")
     ->needs(topicOpt)
     ->needs(msgTypeOpt);
+
+  _app.add_option("--time-source", opt->timeSource,
+      "Measure frequency by message arrival (default) or header.stamp.")
+    ->check(CLI::IsMember({"arrival", "header"}))
+    ->needs(frequencyOpt)
+    ->excludes("--list", "--info", "--echo", "--pub", "--json-output");
 
   _app.callback([opt](){runTopicCommand(*opt); });
 }

@@ -670,6 +670,93 @@ TEST(gzTest, GZ_UTILS_TEST_ENABLED_ONLY_ON_LINUX(ServiceHelpVsCompletionFlags))
 }
 
 //////////////////////////////////////////////////
+TEST(gzTest, TopicTimeSourceOptions)
+{
+  const auto help = custom_exec_str({"topic", "--help"});
+  EXPECT_EQ(0, help.code);
+  EXPECT_NE(std::string::npos, help.cout.find("--time-source"));
+  EXPECT_NE(std::string::npos, help.cout.find("header.stamp"));
+
+  struct InvalidCase
+  {
+    std::vector<std::string> args;
+    const char *expectedInStderr;
+  };
+  const std::vector<InvalidCase> cases = {
+    {{"topic", "--time-source", "header"}, "--frequency"},
+    {{"topic", "--time-source", "arrival"}, "--frequency"},
+    {{"topic", "-f", "--time-source", "header"}, "--topic"},
+    {{"topic", "-f", "-t", "/imu", "--time-source", "invalid"},
+      "--time-source"},
+    {{"topic", "-f", "-l", "-t", "/imu", "--time-source", "header"},
+      "--time-source"},
+    {{"topic", "-f", "-i", "-t", "/imu", "--time-source", "header"},
+      "--time-source"},
+    {{"topic", "-f", "-e", "-t", "/imu", "--time-source", "header"},
+      "--time-source"},
+    {{"topic", "-f", "--json-output", "-t", "/imu", "--time-source", "header"},
+      "--time-source"},
+    {{"topic", "-f", "-p", "data: 1", "-m", "gz.msgs.Int32", "-t", "/imu",
+      "--time-source", "header"}, "--time-source"},
+  };
+  for (const auto &c : cases)
+  {
+    const auto result = custom_exec_str(c.args);
+    EXPECT_NE(0, result.code);
+    EXPECT_NE(std::string::npos, result.cerr.find(c.expectedInStderr))
+        << result.cerr;
+  }
+}
+
+//////////////////////////////////////////////////
+/// \brief Check bash completion for '--time-source' values.
+TEST(gzTest,
+     GZ_UTILS_TEST_ENABLED_ONLY_ON_LINUX(TopicTimeSourceBashCompletion))
+{
+  auto runComp = [](const std::string &_setup)
+  {
+    auto proc = gz::utils::Subprocess(
+      {"/usr/bin/bash", "-c",
+       "\"\". " + std::string(kTransportBashCompletion) + "; " + _setup +
+       "; _gz_topic; printf '%s\\n' \"${COMPREPLY[@]}\"\"\""});
+    auto rc = proc.Join();
+    EXPECT_EQ(0u, rc) << proc.Stderr();
+    return proc.Stdout();
+  };
+
+  EXPECT_EQ(
+      "arrival\nheader\n",
+      runComp("COMP_WORDS=(gz topic -f -t /imu --time-source ''); "
+              "COMP_CWORD=6"));
+  EXPECT_EQ(
+      "header\n",
+      runComp("COMP_WORDS=(gz topic -f -t /imu --time-source h); "
+              "COMP_CWORD=6"));
+  EXPECT_EQ(
+      "arrival\nheader\n",
+      runComp("COMP_WORDS=(gz topic -f -t /imu --time-source '=' ''); "
+              "COMP_CWORD=7"));
+  EXPECT_EQ(
+      "header\n",
+      runComp("COMP_WORDS=(gz topic -f -t /imu --time-source '=' h); "
+              "COMP_CWORD=7"));
+  EXPECT_EQ(
+      "--time-source=arrival\n",
+      runComp("COMP_WORDS=(gz topic -f -t /imu '--time-source=a'); "
+              "COMP_CWORD=5"));
+  const auto cword0 = runComp(
+      "tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT; cd $tmp; "
+      "COMP_WORDS=('' --time-source); COMP_CWORD=0");
+  EXPECT_EQ(std::string::npos, cword0.find("arrival")) << cword0;
+  EXPECT_EQ(std::string::npos, cword0.find("header")) << cword0;
+  const auto cword1 = runComp(
+      "tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT; cd $tmp; "
+      "COMP_WORDS=('' '=' --time-source); COMP_CWORD=1");
+  EXPECT_EQ(std::string::npos, cword1.find("arrival")) << cword1;
+  EXPECT_EQ(std::string::npos, cword1.find("header")) << cword1;
+}
+
+//////////////////////////////////////////////////
 /// \brief Check 'gz topic --help' message and bash completion script for
 /// consistent flags
 TEST(gzTest, GZ_UTILS_TEST_ENABLED_ONLY_ON_LINUX(TopicHelpVsCompletionFlags))
