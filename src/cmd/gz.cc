@@ -19,9 +19,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -32,6 +34,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,6 +43,7 @@
 #pragma warning(disable: 4251)
 #endif
 #include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 #include <google/protobuf/text_format.h>
 #include <google/protobuf/util/json_util.h>
 #include <gz/msgs/empty.pb.h>
@@ -63,6 +67,169 @@
 
 namespace gz::transport
 {
+namespace
+{
+/// \brief Text printed when the selected field is not set.
+constexpr const char *kUnsetField = "<unset>";
+
+//////////////////////////////////////////////////
+/// \brief Split a dot-separated field path into field names.
+/// \param[in] _path Field path, e.g. "position.x".
+/// \return The field names, or an empty vector if the path or any of its
+/// names is empty.
+std::vector<std::string> splitFieldPath(const std::string &_path)
+{
+  std::vector<std::string> names;
+  std::size_t begin = 0;
+  while (true)
+  {
+    const std::size_t end = _path.find('.', begin);
+    names.push_back(_path.substr(begin, end - begin));
+    if (names.back().empty())
+      return {};
+    if (end == std::string::npos)
+      return names;
+    begin = end + 1;
+  }
+}
+
+/// \brief Field path resolved against one message type.
+struct ResolvedPath
+{
+  /// \brief Fields along the path, from the outermost to the innermost.
+  std::vector<const google::protobuf::FieldDescriptor *> fields;
+
+  /// \brief Reason why the path is not valid, or empty if it is valid.
+  std::string error;
+};
+
+//////////////////////////////////////////////////
+/// \brief Resolve field names against a message type. Only the type is
+/// inspected, so an invalid path is reported even when a message along the
+/// path is not set.
+/// \param[in] _type Message type where the path starts.
+/// \param[in] _names Field names, from the outermost to the innermost.
+/// \return The fields along the path, or the reason why the path does not
+/// lead to a field that can be printed.
+ResolvedPath resolveFieldPath(const google::protobuf::Descriptor *_type,
+  const std::vector<std::string> &_names)
+{
+  using google::protobuf::FieldDescriptor;
+
+  ResolvedPath path;
+  const google::protobuf::Descriptor *type = _type;
+  for (std::size_t i = 0; i < _names.size(); ++i)
+  {
+    const std::string &name = _names[i];
+    const FieldDescriptor *field = type->FindFieldByName(name);
+    if (!field)
+    {
+      path.error = "Message type [" + std::string(type->full_name()) +
+        "] has no field [" + name + "]";
+      return path;
+    }
+
+    if (field->is_repeated())
+    {
+      path.error = std::string(field->is_map() ? "Map" : "Repeated") +
+        " field [" + name + "] is not supported";
+      return path;
+    }
+
+    const bool isLast = i + 1 == _names.size();
+    const bool isMessage =
+      field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE;
+    if (!isLast && !isMessage)
+    {
+      path.error = "Field [" + name + "] is not a message, so it has no "
+        "field [" + _names[i + 1] + "]";
+      return path;
+    }
+
+    if (isLast && isMessage)
+    {
+      path.error = "Field [" + name + "] is a message of type [" +
+        std::string(field->message_type()->full_name()) +
+        "]. Select one of its fields";
+      return path;
+    }
+
+    if (field->type() == FieldDescriptor::TYPE_BYTES)
+    {
+      path.error = "Field [" + name + "] has unsupported type [bytes]";
+      return path;
+    }
+
+    path.fields.push_back(field);
+    type = field->message_type();
+  }
+  return path;
+}
+
+//////////////////////////////////////////////////
+/// \brief Get the text of a singular scalar or enum field.
+/// \param[in] _msg Message that directly contains the field.
+/// \param[in] _field Field descriptor, accepted by resolveFieldPath().
+/// \return Value of the field in a single line, without control characters.
+std::string fieldValueToString(const google::protobuf::Message &_msg,
+  const google::protobuf::FieldDescriptor *_field)
+{
+  google::protobuf::TextFormat::Printer printer;
+  printer.SetUseUtf8StringEscaping(true);
+  std::string text;
+  printer.PrintFieldValueToString(_msg, _field, -1, &text);
+
+  // UTF-8 text is not escaped, but it can contain the control characters from
+  // U+0080 to U+009F. In that case, escape everything that is not ASCII.
+  const auto isControl = [](char _first, char _second)
+  {
+    return _first == '\xc2' && static_cast<unsigned char>(_second) < 0xa0;
+  };
+  if (std::adjacent_find(text.begin(), text.end(), isControl) != text.end())
+  {
+    printer.SetUseUtf8StringEscaping(false);
+    printer.PrintFieldValueToString(_msg, _field, -1, &text);
+  }
+  return text;
+}
+
+//////////////////////////////////////////////////
+/// \brief Get the text of the field at the end of a resolved path.
+/// \param[in] _msg Message where the path starts.
+/// \param[in] _fields Fields along the path, resolved for the type of _msg.
+/// \return Value of the field, or kUnsetField if it is not set.
+std::string selectedFieldToString(const google::protobuf::Message &_msg,
+  const std::vector<const google::protobuf::FieldDescriptor *> &_fields)
+{
+  const google::protobuf::Message *msg = &_msg;
+  for (const auto *field : _fields)
+  {
+    const google::protobuf::Reflection *reflection = msg->GetReflection();
+
+    // Fields without presence (e.g. plain proto3 scalars) cannot be told
+    // apart from their default value, so their value is always printed.
+    if (field->has_presence() && !reflection->HasField(*msg, field))
+      return kUnsetField;
+
+    if (field != _fields.back())
+      msg = &reflection->GetMessage(*msg, field);
+  }
+  return fieldValueToString(*msg, _fields.back());
+}
+
+/// \brief Set by SIGINT or SIGTERM while a field is echoed without a limit.
+std::atomic<bool> g_echoShutdown{false};
+static_assert(std::atomic<bool>::is_always_lock_free,
+    "The signal handler requires a lock-free atomic");
+}  // namespace
+
+//////////////////////////////////////////////////
+/// \brief Request the end of cmdTopicEcho() when a signal is captured.
+static void echoSignalHandler(const int /*_signal*/)
+{
+  g_echoShutdown = true;
+}
+
 //////////////////////////////////////////////////
 extern "C" void cmdTopicList()
 {
@@ -413,22 +580,95 @@ extern "C" void cmdServiceReq(const char *_service,
 }
 
 //////////////////////////////////////////////////
-extern "C" void cmdTopicEcho(const char *_topic,
-  const double _duration, int _count, MsgOutputFormat _outputFormat)
+std::function<bool(const ProtoMsg &)> topicFieldCallback(
+    const std::string &_field, std::ostream &_out, std::ostream &_err)
+{
+  auto names = splitFieldPath(_field);
+  if (names.empty())
+  {
+    _err << "Invalid field path [" << _field
+         << "]. Field names must not be empty.\n";
+    return nullptr;
+  }
+
+  // The key is the descriptor and not the type name, as dynamically loaded
+  // types can share a name and have different fields.
+  struct Cache
+  {
+    std::mutex mutex;
+    std::unordered_map<const google::protobuf::Descriptor *,
+                       ResolvedPath> paths;
+  };
+
+  auto cache = std::make_shared<Cache>();
+  return [cache, names = std::move(names), _field, &_out, &_err](
+      const ProtoMsg &_msg)
+  {
+    std::lock_guard<std::mutex> lock(cache->mutex);
+    const auto [it, isNewType] =
+        cache->paths.try_emplace(_msg.GetDescriptor());
+    if (isNewType)
+      it->second = resolveFieldPath(_msg.GetDescriptor(), names);
+
+    const ResolvedPath &path = it->second;
+    if (!path.error.empty())
+    {
+      _err << "Invalid field path [" << _field << "]. " << path.error
+           << ".\n";
+      return false;
+    }
+    _out << selectedFieldToString(_msg, path.fields) << std::endl;
+    return true;
+  };
+}
+
+//////////////////////////////////////////////////
+extern "C" int cmdTopicEcho(const char *_topic,
+  const double _duration, int _count, MsgOutputFormat _outputFormat,
+  const char *_field)
 {
   if (!_topic || std::string(_topic).empty())
   {
     std::cerr << "Invalid topic. Topic must not be empty.\n";
-    return;
+    return 0;
   }
 
-  std::mutex mutex;
-  std::condition_variable condition;
-  int count = 0;
-
-  std::function<void(const ProtoMsg&)> cb = [&](const ProtoMsg &_msg)
+  std::function<bool(const ProtoMsg &)> printField;
+  if (_field)
   {
-    std::lock_guard<std::mutex> lock(mutex);
+    printField = topicFieldCallback(_field, std::cout, std::cerr);
+    if (!printField)
+      return 1;
+  }
+
+  // A callback can still be running after the node is destroyed, so it shares
+  // the ownership of everything it uses.
+  struct State
+  {
+    std::mutex mutex;
+    std::condition_variable condition;
+    int count{0};
+    bool invalidField{false};
+  };
+  auto state = std::make_shared<State>();
+
+  std::function<void(const ProtoMsg&)> cb =
+    [state, printField, _outputFormat](const ProtoMsg &_msg)
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (printField)
+    {
+      // The first invalid message ends the command.
+      if (state->invalidField)
+        return;
+      if (printField(_msg))
+        ++state->count;
+      else
+        state->invalidField = true;
+      state->condition.notify_one();
+      return;
+    }
+
     switch (_outputFormat)
     {
       case MsgOutputFormat::kDefault:
@@ -460,35 +700,58 @@ extern "C" void cmdTopicEcho(const char *_topic,
         std::cerr << "Invalid output format selected.\n";
         return;
     }
-    ++count;
-    condition.notify_one();
+    ++state->count;
+    state->condition.notify_one();
   };
+
+  // Without a field, only a signal can end an echo without a limit.
+  const bool unlimited = _duration < 0 && _count <= 0;
+  if (unlimited && printField)
+  {
+    // An invalid field has to end the command too, and waitForShutdown() cannot
+    // be interrupted. Capture the same signals, before any message is received.
+    g_echoShutdown = false;
+    std::signal(SIGINT, echoSignalHandler);
+    std::signal(SIGTERM, echoSignalHandler);
+  }
 
   Node node;
   if (!node.Subscribe(_topic, cb))
-    return;
+    return 0;
 
-  if (_duration >= 0)
-  {
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-      static_cast<int64_t>(_duration * 1000)));
-    return;
-  }
-
-  // Wait forever if _count <= 0. Otherwise wait for a specific number of
-  // messages.
-  if (_count <= 0)
+  if (unlimited && !printField)
   {
     waitForShutdown();
+    return 0;
+  }
+
+  // Released before the node is destroyed, as it is declared later.
+  std::unique_lock<std::mutex> lock(state->mutex);
+  const auto invalidField = [&state]{return state->invalidField;};
+  if (_duration >= 0)
+  {
+    // Limit the duration to 31 years, as a deadline can overflow the clock.
+    const auto duration = std::chrono::milliseconds(
+      static_cast<int64_t>(std::min(_duration, 1e9) * 1000));
+    state->condition.wait_for(lock, duration, invalidField);
+  }
+  else if (_count > 0)
+  {
+    state->condition.wait(lock, [&state, _count]
+    {
+      return state->invalidField || state->count >= _count;
+    });
   }
   else
   {
-    while (count < _count)
+    // An invalid field wakes this thread immediately. A signal handler cannot
+    // notify a condition variable, so check its flag periodically.
+    while (!g_echoShutdown && !state->condition.wait_for(lock,
+      std::chrono::milliseconds(100), invalidField))
     {
-      std::unique_lock<std::mutex> lock(mutex);
-      condition.wait(lock, [&]{return count >= _count;});
     }
   }
+  return state->invalidField ? 1 : 0;
 }
 
 //////////////////////////////////////////////////
